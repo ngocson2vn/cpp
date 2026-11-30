@@ -2,13 +2,17 @@ import math
 import torch
 torch.set_default_device("cuda")
 
-# T (tokens)   = 4
+# T (tokens)   = 5
 # H (heads)    = 32
 # D (head dim) = 128
-Q = torch.rand(5, 32, 128, dtype=torch.float32)
+T = 5
+H = 32
+D = 128
 
-K = torch.rand(5,  8, 128, dtype=torch.float32)
-V = torch.rand(5,  8, 128, dtype=torch.float32)
+Q = torch.rand(T, H, D, dtype=torch.float32)
+
+K = torch.rand(T,  H//4, D, dtype=torch.float32)
+V = torch.rand(T,  H//4, D, dtype=torch.float32)
 
 #================================================================================
 # Compute Attention Scores
@@ -62,4 +66,12 @@ print(A)
 #================================================================================
 # Compute Weighted Sum of Values
 # Formula: O[i, h] = Σⱼ A[h, i, j] · V[j, h//4]               # [5, 32, 128]
+# A.shape = [32, 5, 5]
+# V.shape = [5,  8, 128]
 #================================================================================
+
+O = torch.zeros()
+for h in range(32):
+  for i in range(5):
+    for j in range(5):
+      O[i, h] += A[h, i, j] * V[j, h//4]

@@ -96,6 +96,8 @@ Row `i` becomes a set of weights over positions 0..i that sum to 1. For example,
 **7. Weighted sum of values: the step where information moves**
 ```
 O[i, h] = Σⱼ A[h, i, j] · V[j, h//4]               # [5, 32, 128]
+
+# V.shape = [5,  8, 128]
 ```
 - `V[j, h//4]` is the 128-d vector for position j in KV head `h//4`
 - For `Σⱼ A[h, i, j] · V[j, h//4]`, `j` runs from 0 to 4, so the sum has 5 terms. Each term is one scalar weight times one 128-d vector, and the result is one 128-d vector. Note that `A[h, i, j] = 0` for `j > i`.

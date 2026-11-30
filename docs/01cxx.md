@@ -1198,3 +1198,31 @@ Well, all good till now. But there’s one problem in our example above. Have yo
 In the above example, fun00 contains pointer p and obj0. Memory allocated for p and obj0 is deallocated, obj0 destructor is called and memory for obj0.a is deallocated.
 
 What about the memory pointed by pointer p which is on heap? No one deallocates that memory and we lost the reference to that memory as well causing memory leak. “Well, Smart pointers comes to our rescue here!!!” And if you carefully observe infact our Class A does what a smart pointer does(ofcourse, few more add-ons needed)!!!
+
+# Macro `__STDC_VERSION__`
+`__STDC_VERSION__` is a predefined macro that tells your code **which version of the ISO C standard the compiler is targeting**. Its value is a `long` integer constant in the form `yyyymmL`, the year and month the standard was published.
+
+### Values by standard
+
+| Standard | `__STDC_VERSION__` |
+|---|---|
+| C89 / C90 | *not defined* (only `__STDC__ == 1`) |
+| C95 (Amendment 1) | `199409L` |
+| C99 | `199901L` |
+| C11 | `201112L` |
+| C17 / C18 | `201710L` |
+| C23 | `202311L` |
+
+The macro was added in the 1995 amendment. Plain C89/C90 compilers don't define it, so if it's missing (and `__STDC__` is defined), you're on C90.
+
+Before a standard is finalized, compilers use placeholder values for its draft mode (`-std=c2x`, `-std=c2y`). Each placeholder is larger than the previous standard's value but isn't the final one. That's one reason to compare with `>=` rather than `==`.
+
+# C function name convention
+For example, `fabsf`
+
+Why Both an f Prefix and an f Suffix?
+
+• The `f` **prefix** exists solely because C already had an integer absolute value function named abs() in <stdlib.h> before floating-point types were standardized. Most other math functions (like sin, cos, and sqrt) do not have an f prefix because they have no integer counterparts.
+
+• The `f` **suffix** was introduced later in the C99 standard so programmers could perform single-precision math directly without implicitly converting float values up to double and back down again.
+

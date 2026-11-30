@@ -90,3 +90,20 @@ Line 697 of "/path/to/worker.cc" was compiled into an instruction block (starts 
         start_new_session=True,
     )
 ```
+
+# Show disassembly flavor
+```
+show disassembly-flavor
+```
+
+# Load an object file
+```bash
+/usr/bin/gdb ./test_memcpy.o
+
+(gdb) info functions
+(gdb) disassemble convert_to_u32(float const&) 
+Dump of assembler code for function _Z14convert_to_u32RKf:
+   0x0000000000000000 <+0>:     mov    (%rdi),%eax
+   0x0000000000000002 <+2>:     ret
+End of assembler dump.
+```

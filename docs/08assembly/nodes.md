@@ -111,3 +111,12 @@ The special %rip register stores the address of the next instruction to execute.
 
 The %rip register on x86-64 is a special-purpose register that always holds the memory address of the next instruction to execute in the program's code segment. The processor increments %rip automatically after each instruction, and control flow instructions like branches set the value of %rip to change the next instruction.
 Perhaps surprisingly, %rip also shows up when an assembly program refers to a global variable. See the sidebar under "Addressing modes" below to understand how %rip-relative addressing works.
+
+# x64 word
+A word is **2 bytes**.
+
+# movd
+```asm
+movd  eax, xmm0 
+```
+`d` means double words

@@ -42,7 +42,8 @@ template HVec<float> torchGemm(const HVec<float>& A,
 template <typename T>
 HVec<T> torchSoftmax(const HVec<T>& hInp,
                      const uint32_t M,
-                     const uint32_t N) {
+                     const uint32_t N,
+                     const int32_t dim) {
   printf("\nLaunching TORCH softmax\n");
   torch::Device device(c10::kCUDA, 0);
   torch::TensorOptions options(device);
@@ -53,7 +54,7 @@ HVec<T> torchSoftmax(const HVec<T>& hInp,
     options
   );
 
-  auto outTensor = inpTensor.softmax(-1);
+  auto outTensor = inpTensor.softmax(dim);
   CHECK_CUDA_ERROR(cudaDeviceSynchronize());
 
   auto devPtr = outTensor.data_ptr();
