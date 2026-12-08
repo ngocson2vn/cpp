@@ -14,3 +14,8 @@ People still say "position" rather than "token" for two reasons:
 
 A smaller point: a token isn't always a whole word. It's a subword piece from the tokenizer. Short common words like "cat" are usually one token, but a long or rare word may be split across several tokens, and therefore across several positions.
 
+# Weighted Sum
+A weighted sum is a sum in which each term is multiplied by its own weight before the addition. So:
+```
+o = a₀·v₀ + a₁·v₁ + a₂·v₂        ✓  multiply each value by its weight, then add
+```
