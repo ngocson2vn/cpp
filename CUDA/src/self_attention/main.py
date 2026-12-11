@@ -70,15 +70,6 @@ for h in range(H):
   o0[h] = a0[h] * v0[h] # 128-term vector
 
 
-# 4. Concatenate heads and project
-o0 = o0.reshape(-1, H * D).contiguous()
-attn_out_0 = torch.matmul(o0, wo).flatten()
-print("Token 0 Attention Output:")
-print(f"attn_out_0.shape = {attn_out_0.shape}")
-print("-" * 50)
-print()
-
-
 #============================================================
 # Token 1: 'cat' (position 1)
 #============================================================
@@ -125,14 +116,6 @@ for h in range(H):
     o1[h] += a1[h, j] * vj[h]
 
 
-# 4. Concatenate heads and project
-print("Token 1 Attention Output:")
-o1 = o1.reshape(-1, H * D).contiguous()          # [1, 4096]
-attn_out_1 = torch.matmul(o1, wo).flatten()
-print(f"attn_out_1.shape = {attn_out_1.shape}")
-print("-" * 50)
-print()
-
 #============================================================
 # Token 2: 'sat' (position 2)
 #============================================================
@@ -161,7 +144,7 @@ s2 = torch.cat(
   dim=-1
 )
 print("Token 2 Attention Scores:")
-print(f"s2.shape = {s2.shape}\n")
+print(f"s2.shape = {s2.shape}\n")  # [32, 3]
 
 # 2. Compute Softmax
 a2 = s2.softmax(dim=-1)
@@ -177,8 +160,3 @@ for h in range(H):
   for j, vj in enumerate(cache_v):
     o2[h] += a2[h, j] * vj[h]
 
-# 4. Concatenate heads and project
-print("Token 2 Attention Output:")
-o2 = o2.reshape(-1, H * D).contiguous()
-attn_out_2 = torch.matmul(o2, wo).flatten()
-print(f"attn_out_2.shape = {attn_out_2.shape}")

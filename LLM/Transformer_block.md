@@ -94,13 +94,13 @@ query the           ✓    ✓    ✓    ✓    ✓
 
 **6. Softmax, row by row**
 ```
-A = softmax(S, axis=-1)                            # [32, 5, 5]
+P = softmax(S, axis=-1)                            # [32, 5, 5]
 ```
 Row *i* becomes a set of weights over positions 0..i that sum to 1. For example, one head's row for "the" might come out as [0.05, 0.60, 0.15, 0.10, 0.10] (numbers made up for illustration). That head would be mostly "looking at" "cat".
 
 **7. Weighted sum of values: the step where information moves**
 ```
-O[i, h] = Σⱼ A[h, i, j] · v[j, h//4]               # [5, 32, 128]
+O[i, h] = Σⱼ P[h, i, j] · v[j, h//4]               # [5, 32, 128]
 ```
 Position *i* receives a blend of value vectors from earlier positions. **This is the only operation in the whole block that moves information between positions.**
 

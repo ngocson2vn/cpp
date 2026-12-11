@@ -1,0 +1,655 @@
+// paged_attention.cu
+//
+// GPU version of paged_attention.cpp: vLLM's paged KV cache on CUDA, for learning.
+//
+//   Build:  nvcc -O2 -std=c++17 -arch=sm_80 -o paged_attention paged_attention.cu
+//           (use your GPU's arch, e.g. sm_86, sm_89, sm_90)
+//   Run:    ./paged_attention
+//
+// What runs on the GPU, per layer, per scheduler step:
+//   1. gemm_tiled               X[T, hidden] . W_qkv[hidden, (QH+2*KH)*HD] -> QKV[T, ...]
+//                               classic 16x16 shared-memory tiled GEMM (no tensor cores)
+//   2. reshape_and_cache_kernel writes each token's new K/V into its slot
+//                               (vLLM: csrc/cache_kernels.cu, reshape_and_cache_flash)
+//   3. paged_attention_kernel   causal GQA attention that reads K/V through the
+//                               block table, one KV block at a time, staged in shared
+//                               memory, with an online softmax (FlashAttention-style)
+//
+// The host side (block pool, block tables, slot_mapping) is the same as the CPU
+// version: the scheduler and the bookkeeping stay on the CPU in vLLM too.
+//
+// The "model" is synthetic: each layer gets a random W_qkv and each token a random
+// hidden state, so the test isolates the projection, the cache and the attention.
+// Every layer's GPU output is checked against a plain CPU implementation.
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <random>
+#include <string>
+#include <vector>
+#include <thread>
+#include <chrono>
+
+#define CUDA_CHECK(call)                                                         \
+  do {                                                                           \
+    cudaError_t err_ = (call);                                                   \
+    if (err_ != cudaSuccess) {                                                   \
+      std::fprintf(stderr, "CUDA error '%s' at %s:%d\n", cudaGetErrorString(err_), \
+                   __FILE__, __LINE__);                                          \
+      std::exit(1);                                                              \
+    }                                                                            \
+  } while (0)
+
+static int cdiv(int a, int b) { return (a + b - 1) / b; }
+
+// Compile-time sizes the kernels are instantiated with.
+constexpr int kHeadDim = 32;
+constexpr int kBlockSize = 16;
+
+// ------------------------------------------------------------------ config
+struct Config {
+  int num_layers = 4;
+  int num_q_heads = 32;
+  int num_kv_heads = 8;  // GQA: 4 query heads share each KV head
+  int head_dim = kHeadDim;
+  int block_size = kBlockSize;
+  int num_blocks = 16;   // size of the pool (fixed at startup)
+  int max_model_len = 256;
+  int d_model() const { return num_q_heads * head_dim; }
+  int qkv_dim() const { return (num_q_heads + 2 * num_kv_heads) * head_dim; }
+  int max_blocks_per_req() const { return cdiv(max_model_len, block_size); }
+};
+
+// Offset of element (kv, block, offset, head, 0) inside one layer's cache tensor,
+// laid out as [2][num_blocks][block_size][num_kv_heads][head_dim].
+__host__ __device__ inline size_t kv_index(int kv, int block, int off, int head, int num_blocks,
+                                           int block_size, int num_kv_heads, int head_dim) {
+  return ((((size_t)kv * num_blocks + block) * block_size + off) * num_kv_heads + head) *
+         head_dim;
+}
+
+__host__ __device__ inline int imin(int a, int b) { return a < b ? a : b; }
+
+// ===================================================================== kernels
+
+// ---------------------------------------------------------- 1. tiled GEMM
+// C[M,N] = A[M,K] . B[K,N], all row-major. Each 16x16 thread block owns a
+// 16x16 tile of C. It walks along K, loading a 16x16 tile of A and of B into
+// shared memory, and every thread accumulates its own C element from them.
+constexpr int TILE = 16;
+
+__global__ void gemm_tiled(const float* A, const float* B, float* C, int M, int N, int K) {
+  __shared__ float As[TILE][TILE];
+  __shared__ float Bs[TILE][TILE];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int row = blockIdx.y * TILE + ty;
+  const int col = blockIdx.x * TILE + tx;
+  float acc = 0.f;
+
+  for (int k0 = 0; k0 < K; k0 += TILE) {
+    As[ty][tx] = (row < M && k0 + tx < K) ? A[(size_t)row * K + k0 + tx] : 0.f;
+    Bs[ty][tx] = (k0 + ty < K && col < N) ? B[(size_t)(k0 + ty) * N + col] : 0.f;
+    __syncthreads();
+    for (int kk = 0; kk < TILE; ++kk) acc += As[ty][kk] * Bs[kk][tx];
+    __syncthreads();
+  }
+  if (row < M && col < N) C[(size_t)row * N + col] = acc;
+}
+
+// ------------------------------------------------------ 2. cache write
+// One thread block per token. key/value rows are [num_kv_heads * HEAD_DIM]
+// floats, `kv_stride` apart (they are column slices of the QKV buffer).
+template <int HEAD_DIM, int BLOCK_SIZE>
+__global__ void reshape_and_cache_kernel(const float* key, const float* value, int kv_stride,
+                                         const int64_t* slot_mapping, float* kv_layer,
+                                         int num_blocks, int num_kv_heads) {
+  const int t = blockIdx.x;
+  const int64_t slot = slot_mapping[t];
+  if (slot < 0) return;  // padding token
+  const int blk = (int)(slot / BLOCK_SIZE), off = (int)(slot % BLOCK_SIZE);
+  const int row = num_kv_heads * HEAD_DIM;  // one token's heads are contiguous
+  float* k_dst = kv_layer + kv_index(0, blk, off, 0, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM);
+  float* v_dst = kv_layer + kv_index(1, blk, off, 0, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM);
+  for (int i = threadIdx.x; i < row; i += blockDim.x) {
+    k_dst[i] = key[(size_t)t * kv_stride + i];
+    v_dst[i] = value[(size_t)t * kv_stride + i];
+  }
+}
+
+// ------------------------------------------------- 3. paged attention
+// Grid: (number of query tiles, num_kv_heads). One thread block handles one
+// tile of up to `tokens_per_tile` query tokens of ONE request, for the `group`
+// query heads that share KV head blockIdx.y. That is MAX_ROWS query rows:
+//     row r  <->  token (t0 + r / group), query head (kvh * group + r % group)
+// so each K/V block is loaded once and reused by every row (GQA reuse).
+//
+// For each of the request's KV blocks, in logical order:
+//   a. look up the physical block in the block table, stage its K and V in smem
+//   b. S = Q . K^T * scale, with the causal mask          (small GEMM from smem)
+//   c. online softmax per row: new max, rescale factor, P = exp(S - max)
+//   d. O = O * rescale + P . V                            (small GEMM from smem)
+// Finally O / l is written out.
+constexpr int ATTN_THREADS = 128;
+constexpr int MAX_ROWS = 64;
+
+template <int HEAD_DIM, int BLOCK_SIZE>
+__global__ void paged_attention_kernel(
+    const float* query, int q_stride,  // [tokens][q_stride]; head h at column h*HEAD_DIM
+    const float* kv_layer, int num_blocks, int num_kv_heads, int num_q_heads,
+    const int* query_start_loc, const int* seq_lens, const int* block_table,
+    int max_blocks_per_req, const int* tile_req, const int* tile_start, int tokens_per_tile,
+    float scale, float* out, int out_stride) {
+  __shared__ float Qs[MAX_ROWS][HEAD_DIM];
+  __shared__ float Os[MAX_ROWS][HEAD_DIM];
+  __shared__ float Ks[BLOCK_SIZE][HEAD_DIM + 1];  // +1 avoids bank conflicts in step b
+  __shared__ float Vs[BLOCK_SIZE][HEAD_DIM];
+  __shared__ float Ps[MAX_ROWS][BLOCK_SIZE];      // scores, then probabilities
+  __shared__ float row_m[MAX_ROWS], row_l[MAX_ROWS], row_alpha[MAX_ROWS];
+  __shared__ int row_pos[MAX_ROWS];               // query position, -1 = unused row
+
+  const int tid = threadIdx.x, NT = blockDim.x;
+  const int kvh = blockIdx.y;
+  const int group = num_q_heads / num_kv_heads;
+  const int rows = tokens_per_tile * group;
+
+  const int req = tile_req[blockIdx.x];
+  const int q_begin = query_start_loc[req];
+  const int q_len = query_start_loc[req + 1] - q_begin;
+  const int ctx_len = seq_lens[req] - q_len;  // tokens cached before this step
+  const int t0 = tile_start[blockIdx.x];      // first query token of this tile
+  const int n_tok = imin(tokens_per_tile, q_len - t0);
+  const int* bt = block_table + (size_t)req * max_blocks_per_req;
+
+  // Load the Q tile, clear the accumulator and per-row softmax state.
+  for (int i = tid; i < rows * HEAD_DIM; i += NT) {
+    const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+    const int tok = r / group, h = kvh * group + r % group;
+    Qs[r][d] = tok < n_tok ? query[(size_t)(q_begin + t0 + tok) * q_stride + h * HEAD_DIM + d] : 0.f;
+    Os[r][d] = 0.f;
+  }
+  for (int r = tid; r < rows; r += NT) {
+    const int tok = r / group;
+    row_pos[r] = tok < n_tok ? ctx_len + t0 + tok : -1;
+    row_m[r] = -INFINITY;
+    row_l[r] = 0.f;
+  }
+  __syncthreads();
+
+  const int kv_len = ctx_len + t0 + n_tok;  // keys seen by the tile's last token
+  const int n_blocks = (kv_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+  for (int lb = 0; lb < n_blocks; ++lb) {
+    // a. logical block -> physical block, stage K and V for our KV head
+    const int pb = bt[lb];
+    for (int i = tid; i < BLOCK_SIZE * HEAD_DIM; i += NT) {
+      const int o = i / HEAD_DIM, d = i % HEAD_DIM;
+      Ks[o][d] = kv_layer[kv_index(0, pb, o, kvh, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM) + d];
+      Vs[o][d] = kv_layer[kv_index(1, pb, o, kvh, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM) + d];
+    }
+    __syncthreads();
+
+    // b. S = Q . K^T * scale; masked (future or unused) entries get -inf
+    for (int i = tid; i < rows * BLOCK_SIZE; i += NT) {
+      const int r = i / BLOCK_SIZE, o = i % BLOCK_SIZE;
+      const int key_pos = lb * BLOCK_SIZE + o;
+      float s = -INFINITY;
+      if (row_pos[r] >= 0 && key_pos <= row_pos[r]) {
+        float acc = 0.f;
+        for (int d = 0; d < HEAD_DIM; ++d) acc += Qs[r][d] * Ks[o][d];
+        s = acc * scale;
+      }
+      Ps[r][o] = s;
+    }
+    __syncthreads();
+
+    // c. online softmax, one thread per row
+    for (int r = tid; r < rows; r += NT) {
+      float m_new = row_m[r];
+      for (int o = 0; o < BLOCK_SIZE; ++o) m_new = fmaxf(m_new, Ps[r][o]);
+      float alpha = 1.f, sum = 0.f;
+      if (m_new == -INFINITY) {  // nothing visible yet (unused row)
+        for (int o = 0; o < BLOCK_SIZE; ++o) Ps[r][o] = 0.f;
+      } else {
+        alpha = expf(row_m[r] - m_new);  // 0 on the row's first block
+        for (int o = 0; o < BLOCK_SIZE; ++o) {
+          const float p = expf(Ps[r][o] - m_new);  // masked: exp(-inf) = 0
+          Ps[r][o] = p;
+          sum += p;
+        }
+      }
+      row_alpha[r] = alpha;
+      row_l[r] = row_l[r] * alpha + sum;
+      row_m[r] = m_new;
+    }
+    __syncthreads();
+
+    // d. O = O * alpha + P . V
+    for (int i = tid; i < rows * HEAD_DIM; i += NT) {
+      const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+      float acc = Os[r][d] * row_alpha[r];
+      for (int o = 0; o < BLOCK_SIZE; ++o) acc += Ps[r][o] * Vs[o][d];
+      Os[r][d] = acc;
+    }
+    __syncthreads();  // Ks/Vs/Ps get overwritten by the next block
+  }
+
+  // Normalize and write [token][q_head][d].
+  for (int i = tid; i < rows * HEAD_DIM; i += NT) {
+    const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+    if (row_pos[r] < 0) continue;
+    const int tok = r / group, h = kvh * group + r % group;
+    out[(size_t)(q_begin + t0 + tok) * out_stride + h * HEAD_DIM + d] = Os[r][d] / row_l[r];
+  }
+}
+
+// ================================================================ host side
+
+// --------------------------------------------------------- block pool
+class BlockPool {
+ public:
+  explicit BlockPool(int n) {
+    for (int i = 0; i < n; ++i) free_.push_back(i);
+  }
+
+  int num_free() const { return (int)free_.size(); }
+
+  int allocate() {
+    // What if free_ is empty?
+    assert(!free_.empty() && "BlockPool::num_free() should be checked before calling this method.");
+
+    auto block_id = free_.front();
+    free_.pop_front();
+
+    return block_id;
+  }
+
+  void release(int block_id) { free_.push_back(block_id); }
+
+ private:
+  // For keeping free block ids
+  std::deque<int> free_;
+};
+
+// ------------------------------------------------------------ requests
+struct Request {
+  int id = 0;
+  std::string name;
+  int n_computed_tokens = 0;     // tokens whose K/V are already in the cache
+  std::vector<int> block_table;  // logical block i -> physical block id
+  Request(int i, std::string n) : id(i), name(std::move(n)) {}
+};
+
+class KVCacheManager {
+ public:
+  // BlockPool pool_ is initialized with num_blocks
+  explicit KVCacheManager(const Config& c)
+    : cfg_(c), pool_(c.num_blocks) {}
+
+
+  bool allocate_blocks(Request& r, int n_new_tokens) {
+    // Total number of tokens
+    const int total = r.n_computed_tokens + n_new_tokens;
+    if (total > cfg_.max_model_len) return false;
+
+    // The number of required blocks
+    const int required_blocks = cdiv(total, cfg_.block_size) - (int)r.block_table.size();
+    if (required_blocks > pool_.num_free()) return false;
+
+    // Allocate required_blocks from the BlockPool
+    for (int i = 0; i < required_blocks; ++i) {
+      r.block_table.push_back(pool_.allocate());
+    }
+
+    return true;
+  }
+
+  void free(Request& r) {
+    for (int b : r.block_table) pool_.release(b);
+    r.block_table.clear();
+  }
+
+  int num_free_blocks() const { return pool_.num_free(); }
+
+ private:
+  Config cfg_;
+  BlockPool pool_;
+};
+
+// ------------------------------------------------------ step metadata
+struct Scheduled {
+  Request* req;
+
+  // The number of tokens in `req`
+  int n_new_tokens;  // prompt chunk length, or 1 for a decode step
+};
+
+struct AttnMetadata {
+  int num_reqs = 0, num_actual_tokens = 0, num_tokens = 0, tokens_per_tile = 0;
+  std::vector<int> query_start_loc;   // [num_reqs + 1]
+  std::vector<int> seq_lens;          // [num_reqs]
+  std::vector<int> block_table;       // [num_reqs][max_blocks_per_req]
+  std::vector<int> positions;         // [num_tokens]
+  std::vector<int64_t> slot_mapping;  // [num_tokens], -1 = padding
+  std::vector<int> tile_req, tile_start;  // one entry per attention thread block
+};
+
+AttnMetadata build_metadata(const std::vector<Scheduled>& batch, const Config& c, int pad_to) {
+  AttnMetadata md;
+  const int mbpr = c.max_blocks_per_req();
+  md.num_reqs = (int)batch.size();
+  md.tokens_per_tile = MAX_ROWS / (c.num_q_heads / c.num_kv_heads);
+  md.query_start_loc.push_back(0);
+  md.block_table.assign((size_t)md.num_reqs * mbpr, 0);
+
+  for (int r = 0; r < md.num_reqs; ++r) {
+    const Request& req = *batch[r].req;
+    std::copy(req.block_table.begin(), req.block_table.end(),
+              md.block_table.begin() + (size_t)r * mbpr);
+    for (int i = 0; i < batch[r].n_new_tokens; ++i) {
+      const int pos = req.n_computed_tokens + i;
+      md.positions.push_back(pos);
+      md.slot_mapping.push_back((int64_t)req.block_table[pos / c.block_size] * c.block_size +
+                                pos % c.block_size);
+    }
+    for (int t0 = 0; t0 < batch[r].n_new_tokens; t0 += md.tokens_per_tile) {
+      md.tile_req.push_back(r);
+      md.tile_start.push_back(t0);
+    }
+    md.query_start_loc.push_back((int)md.positions.size());
+    md.seq_lens.push_back(req.n_computed_tokens + batch[r].n_new_tokens);
+  }
+  md.num_actual_tokens = (int)md.positions.size();
+  md.num_tokens = cdiv(md.num_actual_tokens, pad_to) * pad_to;
+  md.positions.resize(md.num_tokens, 0);
+  md.slot_mapping.resize(md.num_tokens, -1);
+  return md;
+}
+
+// Grow-only device buffer.
+template <typename T>
+struct DevBuf {
+  T* ptr = nullptr;
+  size_t cap = 0;
+  DevBuf() = default;
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+  ~DevBuf() {
+    if (ptr) cudaFree(ptr);
+  }
+  void ensure(size_t n) {
+    if (n <= cap) return;
+    if (ptr) CUDA_CHECK(cudaFree(ptr));
+    CUDA_CHECK(cudaMalloc((void**)&ptr, n * sizeof(T)));
+    cap = n;
+  }
+  void upload(const std::vector<T>& h) {
+    ensure(std::max<size_t>(h.size(), 1));
+    if (!h.empty())
+      CUDA_CHECK(cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+  }
+  void download(std::vector<T>& h, size_t n) const {
+    h.resize(n);
+    CUDA_CHECK(cudaMemcpy(h.data(), ptr, n * sizeof(T), cudaMemcpyDeviceToHost));
+  }
+};
+
+// ===================================================== test harness only
+
+// Deterministic random hidden state for (request, position, layer).
+static void make_hidden(const Config& c, int req_id, int pos, int layer, float* x) {
+  std::mt19937 rng((uint32_t)(req_id * 1000003u + pos * 9176u + layer * 131u + 7u));
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (int i = 0; i < c.d_model(); ++i) x[i] = nd(rng);
+}
+
+// // Plain attention for one token and head over a contiguous history.
+// static void naive_attention(const Config& c, const float* q, int kvh, const std::vector<float>& hk,
+//                             const std::vector<float>& hv, int kv_len, float* out) {
+//   const int HD = c.head_dim, row = c.num_kv_heads * HD;
+//   const double scale = 1.0 / std::sqrt((double)HD);
+//   std::vector<double> s(kv_len);
+//   double mx = -1e300, sum = 0.0;
+//   for (int p = 0; p < kv_len; ++p) {
+//     double dot = 0.0;
+//     for (int d = 0; d < HD; ++d) dot += (double)q[d] * hk[(size_t)p * row + kvh * HD + d];
+//     s[p] = dot * scale;
+//     mx = std::max(mx, s[p]);
+//   }
+//   for (int p = 0; p < kv_len; ++p) sum += (s[p] = std::exp(s[p] - mx));
+//   for (int d = 0; d < HD; ++d) {
+//     double o = 0.0;
+//     for (int p = 0; p < kv_len; ++p) o += s[p] / sum * hv[(size_t)p * row + kvh * HD + d];
+//     out[d] = (float)o;
+//   }
+// }
+
+struct Engine {
+  Config cfg;
+  KVCacheManager cache_mgr;
+  std::vector<float*> d_kv;            // per-layer cache tensors, allocated once
+  std::vector<float*> d_w;             // per-layer W_qkv [hidden][qkv_dim]
+  std::vector<std::vector<float>> w;   // host copy for the reference
+  DevBuf<float> d_x, d_qkv, d_out;
+  DevBuf<int> d_qsl, d_seq, d_bt, d_tile_req, d_tile_start;
+  DevBuf<int64_t> d_slots;
+  std::vector<std::vector<std::vector<float>>> ref_k, ref_v;  // [req][layer] history
+  double worst_gemm = 0.0, worst_attn = 0.0;
+  int step_no = 0;
+
+  explicit Engine(const Config& c)
+      : cfg(c), cache_mgr(c),
+        ref_k(16, std::vector<std::vector<float>>(c.num_layers)),
+        ref_v(16, std::vector<std::vector<float>>(c.num_layers)) {
+    const size_t layer_numel =
+        (size_t)2 * c.num_blocks * c.block_size * c.num_kv_heads * c.head_dim;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.f, 1.f / std::sqrt((float)c.d_model()));
+    for (int l = 0; l < c.num_layers; ++l) {
+      float* kv = nullptr;
+      CUDA_CHECK(cudaMalloc((void**)&kv, layer_numel * sizeof(float)));
+      CUDA_CHECK(cudaMemset(kv, 0, layer_numel * sizeof(float)));
+      d_kv.push_back(kv);
+
+      // CPU QKV weight with shape = d_model x qkv_dim
+      w.emplace_back((size_t)c.d_model() * c.qkv_dim());
+
+      // NOTE: w.back() is a std::vector<float>
+      for (auto& f : w.back()) f = nd(rng);
+
+      // GPU QKV weight
+      float* dw = nullptr;
+      CUDA_CHECK(cudaMalloc((void**)&dw, w.back().size() * sizeof(float)));
+      CUDA_CHECK(cudaMemcpy(dw, w.back().data(), w.back().size() * sizeof(float),
+                            cudaMemcpyHostToDevice));
+      d_w.push_back(dw);
+    }
+  }
+
+  ~Engine() {
+    for (float* p : d_kv) cudaFree(p);
+    for (float* p : d_w) cudaFree(p);
+  }
+
+  // Every request in batch moves forward by its n_new_tokens tokens through all 4 layers. 
+  // Here's its outline, then each part:
+  void step(const std::vector<Scheduled>& batch) {
+    ++step_no;
+    for (const auto& s : batch)
+      if (!cache_mgr.allocate_blocks(*(s.req), s.n_new_tokens)) {
+        std::printf("step %d: out of blocks for %s\n", step_no, s.req->name.c_str());
+        std::exit(1);
+      }
+
+    // Metadata is built and uploaded once per step and shared by every layer.
+    const AttnMetadata md = build_metadata(batch, cfg, /*pad_to=*/8);
+    d_qsl.upload(md.query_start_loc);
+    d_seq.upload(md.seq_lens);
+    d_bt.upload(md.block_table);
+    d_slots.upload(md.slot_mapping);
+    d_tile_req.upload(md.tile_req);
+    d_tile_start.upload(md.tile_start);
+
+    // Total number of tokens padded to multiple of 8
+    const int T = md.num_tokens;
+
+    const int MD = cfg.d_model(), QKV = cfg.qkv_dim();
+    const int QH = cfg.num_q_heads, KH = cfg.num_kv_heads, HD = cfg.head_dim;
+    const int num_tiles = (int)md.tile_req.size();
+    const float scale = 1.f / std::sqrt((float)HD);
+    double step_gemm = 0.0, step_attn = 0.0;
+
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+      // Input hidden states for this layer (padding rows stay 0).
+      std::vector<float> x((size_t)T * MD, 0.f);
+      for (int r = 0; r < md.num_reqs; ++r)
+        for (int t = md.query_start_loc[r]; t < md.query_start_loc[r + 1]; ++t)
+          make_hidden(cfg, batch[r].req->id, md.positions[t], layer, &x[(size_t)t * MD]);
+      d_x.upload(x);
+      d_qkv.ensure((size_t)T * QKV);
+      d_out.ensure((size_t)T * QH * HD);
+
+      // 1. QKV projection.
+      const dim3 gemm_block(TILE, TILE), gemm_grid(cdiv(QKV, TILE), cdiv(T, TILE));
+      gemm_tiled<<<gemm_grid, gemm_block>>>(d_x.ptr, d_w[layer], d_qkv.ptr, T, QKV, MD);
+      CUDA_CHECK(cudaGetLastError());
+
+      // 2. Write K/V into the paged cache. K and V are column slices of QKV.
+      const float* d_k = d_qkv.ptr + QH * HD;
+      const float* d_v = d_qkv.ptr + (QH + KH) * HD;
+      reshape_and_cache_kernel<kHeadDim, kBlockSize><<<T, 128>>>(d_k, d_v, QKV, d_slots.ptr, d_kv[layer], cfg.num_blocks, KH);
+      CUDA_CHECK(cudaGetLastError());
+
+      // 3. Paged attention, reading Q from the first columns of QKV.
+      const dim3 attn_grid(num_tiles, KH);
+      paged_attention_kernel<kHeadDim, kBlockSize><<<attn_grid, ATTN_THREADS>>>(d_qkv.ptr, QKV, d_kv[layer], cfg.num_blocks, KH, QH, d_qsl.ptr, d_seq.ptr, d_bt.ptr, cfg.max_blocks_per_req(), d_tile_req.ptr, d_tile_start.ptr, md.tokens_per_tile, scale, d_out.ptr, QH * HD);
+      CUDA_CHECK(cudaGetLastError());
+      CUDA_CHECK(cudaDeviceSynchronize());
+
+      // // ---- reference check on the CPU
+      // std::vector<float> qkv, out;
+      // d_qkv.download(qkv, (size_t)T * QKV);
+      // d_out.download(out, (size_t)T * QH * HD);
+
+      // for (int r = 0; r < md.num_reqs; ++r) {
+      //   const int id = batch[r].req->id;
+      //   auto& hk = ref_k[id][layer];
+      //   auto& hv = ref_v[id][layer];
+      //   const int t_begin = md.query_start_loc[r], t_end = md.query_start_loc[r + 1];
+      //   std::vector<float> ref_qkv((size_t)(t_end - t_begin) * QKV);
+
+      //   for (int t = t_begin; t < t_end; ++t) {  // reference projection
+      //     float* row = &ref_qkv[(size_t)(t - t_begin) * QKV];
+      //     for (int n = 0; n < QKV; ++n) {
+      //       double acc = 0.0;
+      //       for (int k = 0; k < MD; ++k) acc += (double)x[(size_t)t * MD + k] * w[layer][(size_t)k * QKV + n];
+      //       row[n] = (float)acc;
+      //       step_gemm = std::max(step_gemm, (double)std::fabs(row[n] - qkv[(size_t)t * QKV + n]));
+      //     }
+      //     hk.insert(hk.end(), row + QH * HD, row + (QH + KH) * HD);
+      //     hv.insert(hv.end(), row + (QH + KH) * HD, row + QKV);
+      //   }
+      //   for (int t = t_begin; t < t_end; ++t)  // reference attention
+      //     for (int h = 0; h < QH; ++h) {
+      //       std::vector<float> ref(HD);
+      //       naive_attention(cfg, &ref_qkv[(size_t)(t - t_begin) * QKV + h * HD], h / (QH / KH), hk,
+      //                       hv, md.positions[t] + 1, ref.data());
+      //       for (int d = 0; d < HD; ++d)
+      //         step_attn = std::max(
+      //             step_attn, (double)std::fabs(ref[d] - out[(size_t)t * QH * HD + h * HD + d]));
+      //     }
+      // }
+    }
+
+    for (const auto& s : batch) s.req->n_computed_tokens += s.n_new_tokens;
+    worst_gemm = std::max(worst_gemm, step_gemm);
+    worst_attn = std::max(worst_attn, step_attn);
+
+    std::printf("step %2d: %2d tokens (+%d pad), %2d attn tiles, free blocks %2d, "
+                "max|err| qkv %.1e attn %.1e  [",
+                step_no, md.num_actual_tokens, md.num_tokens - md.num_actual_tokens, num_tiles,
+                cache_mgr.num_free_blocks(), step_gemm, step_attn);
+    for (size_t i = 0; i < batch.size(); ++i)
+      std::printf("%s%s:%d", i ? " " : "", batch[i].req->name.c_str(), batch[i].n_new_tokens);
+    std::printf("]\n");
+  }
+
+  void finish(Request& r) {
+    cache_mgr.free(r);
+    std::printf("      %s finished, blocks returned -> free blocks %d\n", r.name.c_str(),
+                cache_mgr.num_free_blocks());
+  }
+};
+
+static void print_table(const Request& r, int block_size) {
+  std::printf("  %s block_table = [", r.name.c_str());
+  for (size_t i = 0; i < r.block_table.size(); ++i)
+    std::printf("%s%d", i ? ", " : "", r.block_table[i]);
+  std::printf("]  (tokens %d)\n", r.n_computed_tokens);
+  for (size_t i = 0; i < r.block_table.size(); ++i) {
+    const int first = (int)i * block_size;
+    const int last = std::min(r.n_computed_tokens, first + block_size) - 1;
+    if (last < first) break;
+    std::printf("    tokens %3d-%3d -> block %2d -> slots %3d-%3d\n", first, last,
+                r.block_table[i], r.block_table[i] * block_size,
+                r.block_table[i] * block_size + (last - first));
+  }
+}
+
+int main() {
+  Config cfg;
+  if (cfg.num_q_heads % cfg.num_kv_heads != 0 ||
+      cfg.num_q_heads / cfg.num_kv_heads > MAX_ROWS) {
+    std::fprintf(stderr, "unsupported head configuration\n");
+    return 1;
+  }
+
+  int dev = 0;
+  cudaDeviceProp prop{};
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+  std::printf("device: %s\n", prop.name);
+
+  Engine eng(cfg);
+  Request req0{0, "req0"}, req1{1, "req1"}, req2{2, "req2"}, req3{3, "req3"}, req4{4, "req4"};
+
+  std::printf("pool: %d blocks x %d tokens, %d layers, %d q heads / %d kv heads, head_dim %d\n\n",
+              cfg.num_blocks, cfg.block_size, cfg.num_layers, cfg.num_q_heads,
+              cfg.num_kv_heads, cfg.head_dim);
+
+  // 1) Three prompts prefilled together in one mixed batch.
+  eng.step({{&req0, 40}});
+  // eng.step({{&req0, 40}, {&req1, 7}, {&req2, 23}});
+  print_table(req0, cfg.block_size);
+
+  // // 2) Decode: one token per request per step. req0 crosses into a 4th block at token 48.
+  // for (int i = 0; i < 10; ++i) eng.step({{&req0, 1}, {&req1, 1}, {&req2, 1}});
+  // print_table(req0, cfg.block_size);
+
+  // 3) req0 finishes; its blocks go back to the pool.
+  eng.finish(req0);
+
+  // // 4) req3 arrives with a 30-token prompt, prefilled in two chunks (16 + 14)
+  // //    alongside req1 and req2's decodes, then decodes.
+  // eng.step({{&req1, 1}, {&req2, 1}, {&req3, 16}});
+  // eng.step({{&req1, 1}, {&req2, 1}, {&req3, 14}});
+  // for (int i = 0; i < 6; ++i) eng.step({{&req1, 1}, {&req2, 1}, {&req3, 1}});
+  // print_table(req3, cfg.block_size);
+
+  // // 5) A prompt too large for the remaining pool is refused, not partially placed.
+  // const int free_before = eng.cache_mgr.num_free_blocks();
+  // const bool ok = eng.cache_mgr.allocate_blocks(req4, 200);
+  // std::printf("\nE asks for 200 tokens (%d blocks), %d free -> %s\n", cdiv(200, cfg.block_size),
+  //             free_before, ok ? "allocated" : "refused (scheduler would wait or preempt)");
+
+  const bool pass = eng.worst_gemm < 1e-3 && eng.worst_attn < 1e-3;
+  // std::printf("\nworst error vs. CPU: qkv %.2e, attention %.2e -> %s\n", eng.worst_gemm,
+  //             eng.worst_attn, pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}

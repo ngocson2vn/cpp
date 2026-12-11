@@ -1,43 +1,11 @@
-# Self Attention
+# Self-attention
 Read more [Transformer_block.md](../../../LLM/Transformer_block.md)
 
 **Setup:** T = 5 tokens ("The cat sat on the"), `d_model = 4096`, `32 query heads` and `8 key/value heads` (grouped-query attention), `head_dim = 128`, MLP hidden size = 14,336.
 
----
+Self-attention takes Q, K, and V as input tensors and then performs only the following operations:
 
-### 0. Embedding (once, before block 1)
-```
-ids = [791, 8415, 7731, 389, 279]      # illustrative token ids
-x   = E[ids]                           # E: [128256, 4096] → x: [5, 4096]
-```
-
-This is just a row lookup. Row *i* depends only on which token sits at position *i*. That's what "in isolation" means. Llama adds no positional vector here; position enters later, at step 3.
-
-`x` is the **residual stream**. Everything below either reads from it or adds to it.
-
-### 1. RMSNorm
-```
-h = g₁ ⊙ x / sqrt(mean(x², axis=-1) + 1e-5)      # [5, 4096]
-```
-Each position is normalized independently, so nothing mixes yet. `x` itself is left unchanged; the block works on the normalized copy `h`.
-
-### 2. Project to Q, K, V
-```
-Q = h @ W_Q    # [4096, 4096] → [5, 4096] → reshape [5, 32, 128]
-K = h @ W_K    # [4096, 1024] → [5, 1024] → reshape [5,  8, 128]
-V = h @ W_V    # [4096, 1024] → [5, 1024] → reshape [5,  8, 128]
-```
-Every position produces three things:
-- a **query**: "what am I looking for?"
-- a **key**: "what do I contain?"
-- a **value**: "what I'll hand over if picked."
-
-This step is still per-position.
-
-### 3. RoPE (rotary position encoding)
-Each 128-dim q and k vector is split into 64 pairs of numbers. Pair *j* at position *p* is rotated by the angle p·θⱼ. V is not rotated. Because of the rotation, q_i · k_j ends up depending on the relative offset i − j. This is the only place position information enters the model.
-
-### 4. Attention scores
+### 1. Attention scores
 ```
 S[h, i, j] = Q[i, h] · K[j, h//4] / sqrt(128)     # [32, 5, 5]
 ```
@@ -76,7 +44,7 @@ Two properties are worth noting:
   S[h] = Q[:, h, :] @ K[:, h//4, :].T      # [5, 128] @ [128, 5] → [5, 5]
   ```
 
-**5. Causal mask**
+**2. Causal mask**
 `S[h, i, j] = −∞` wherever `j > i`:
 ```
             keys:  The  cat  sat  on   the
@@ -87,15 +55,17 @@ query on            ✓    ✓    ✓    ✓    ·
 query the           ✓    ✓    ✓    ✓    ✓
 ```
 
-**6. Softmax, row by row**
+**3. Softmax, row by row**
 ```
-A = softmax(S, axis=-1)                            # [32, 5, 5]
+P = softmax(S, axis=-1)                            # [32, 5, 5]
 ```
+NOTE: P means probabilities.
+
 Row `i` becomes a set of weights over positions 0..i that sum to 1. For example, one head's row for "the" might come out as [0.05, 0.60, 0.15, 0.10, 0.10] (numbers made up for illustration). That head would be mostly "looking at" "cat".
 
-**7. Weighted sum of values: the step where information moves**
+**4. Weighted sum of values: the step where information moves**
 ```
-O[i, h] = Σⱼ A[h, i, j] · V[j, h//4]               # [5, 32, 128]
+O[i, h] = Σⱼ P[h, i, j] · V[j, h//4]               # [5, 32, 128]
 
 # V.shape = [5,  8, 128]
 ```
@@ -104,16 +74,6 @@ O[i, h] = Σⱼ A[h, i, j] · V[j, h//4]               # [5, 32, 128]
 
 Position `i` receives a blend of value vectors from earlier positions. **This is the only operation in the whole block that moves information between positions.**
 
-**8. Concatenate heads and project**
-```
-attn_out = concat(O) @ W_O                         # [5, 4096] @ [4096, 4096] → [5, 4096]
-```
-
-**9. Residual add**
-```
-x = x + attn_out                                   # [5, 4096]
-```
-The attention half doesn't replace `x`. It writes a correction on top of it.
 
 
 # Llama-3.1-8B-Instruct
