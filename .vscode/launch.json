@@ -211,6 +211,19 @@
                 "DYNAMO_CACHE_START_INDEX": "1",
                 "TORCHINDUCTOR_ENABLE_INFERENCE_FX_PASS": "1"
             }
-        }
+        },
+        {
+            "name": "cuda_paged_attention",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceRoot}/CUDA/src/self_attention/paged_attention_gpu",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerArgs": "-x '${workspaceFolder}/gdb.conf'"
+        },
     ]
 }
