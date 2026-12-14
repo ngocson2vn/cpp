@@ -111,99 +111,187 @@ template <int HEAD_DIM, int BLOCK_SIZE>
 __global__ void reshape_and_cache_kernel(const float* key, const float* value, int kv_stride,
                                          const int64_t* slot_mapping, float* kv_layer,
                                          int num_blocks, int num_kv_heads) {
+  // Each thread block is responsible for 1 token K and V pair
   const int t = blockIdx.x;
+
+  // token index -> slot
   const int64_t slot = slot_mapping[t];
   if (slot < 0) return;  // padding token
-  const int blk = (int)(slot / BLOCK_SIZE), off = (int)(slot % BLOCK_SIZE);
-  const int row = num_kv_heads * HEAD_DIM;  // one token's heads are contiguous
+
+  const int blk = (int)(slot / BLOCK_SIZE);
+  const int off = (int)(slot % BLOCK_SIZE);
+  const int row_size = num_kv_heads * HEAD_DIM;  // one token's heads are contiguous
   float* k_dst = kv_layer + kv_index(0, blk, off, 0, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM);
   float* v_dst = kv_layer + kv_index(1, blk, off, 0, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM);
-  for (int i = threadIdx.x; i < row; i += blockDim.x) {
+  for (int i = threadIdx.x; i < row_size; i += blockDim.x) {
     k_dst[i] = key[(size_t)t * kv_stride + i];
     v_dst[i] = value[(size_t)t * kv_stride + i];
   }
 }
 
 // ------------------------------------------------- 3. paged attention
-// Grid: (number of query tiles, num_kv_heads). One thread block handles one
-// tile of up to `tokens_per_tile` query tokens of ONE request, for the `group`
-// query heads that share KV head blockIdx.y. That is MAX_ROWS query rows:
-//     row r  <->  token (t0 + r / group), query head (kvh * group + r % group)
+// Names follow vLLM. Arguments use the FlashAttention backend's metadata names
+// (vllm/v1/attention/backends/flash_attn.py); index variables follow vLLM's
+// paged-attention CUDA kernel (seq_idx, kv_head_idx, num_q_heads_per_kv, ...).
+//
+//   query_start_loc  [num_seqs + 1]  where each sequence's queries start
+//                                    (FlashAttention: cu_seqlens_q)
+//   seq_lens         [num_seqs]      keys per sequence; its queries are the last ones
+//                                    (FlashAttention: seqused_k)
+//   block_table      [num_seqs][max_num_blocks_per_seq]
+//   max_query_len    most queries any one sequence has (FlashAttention: max_seqlen_q)
+//   key_cache,       the two halves of one layer's kv_cache (kv_cache.unbind(0)),
+//   value_cache      each [num_blocks][BLOCK_SIZE][num_kv_heads][HEAD_SIZE]
+//
+// The kernel knows nothing about requests or scheduler steps, only sequences.
+//
+// Grid: (query tiles of the longest sequence, num_seqs, num_kv_heads).
+//   blockIdx.x = which tile of the sequence's queries
+//   blockIdx.y = seq_idx
+//   blockIdx.z = kv_head_idx
+// Sequences shorter than the longest one get some tiles with no work; those
+// thread blocks exit immediately (as FlashAttention's varlen kernels do).
+//
+// A tile holds tokens_per_tile = MAX_ROWS / num_q_heads_per_kv query tokens of
+// ONE sequence, for the query heads that share KV head kv_head_idx. That is up
+// to MAX_ROWS query rows:
+//     row r  <->  token (tile_start + r / num_q_heads_per_kv),
+//                 head  (kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv)
 // so each K/V block is loaded once and reused by every row (GQA reuse).
 //
-// For each of the request's KV blocks, in logical order:
+// For each of the sequence's KV blocks, in logical order:
 //   a. look up the physical block in the block table, stage its K and V in smem
 //   b. S = Q . K^T * scale, with the causal mask          (small GEMM from smem)
 //   c. online softmax per row: new max, rescale factor, P = exp(S - max)
 //   d. O = O * rescale + P . V                            (small GEMM from smem)
 // Finally O / l is written out.
-constexpr int ATTN_THREADS = 128;
+constexpr int NUM_THREADS = 128;
+
+// Maximum number of query heads that one CTA can handle.
+// 
+// Kernel grid = (num_token_tiles, num_sequences, num_kv_heads).
+// One CTA handles 1 tile of tokens that belongs to the same sequence and shares the same kv head.
+// One token has `num_q_heads // num_kv_heads` rows (query heads) that share the same kv head, 
+// so `MAX_ROWS` is the maximum number of query heads that belong to 
+// `cdiv(MAX_ROWS, num_q_heads // num_kv_heads)` different tokens.
 constexpr int MAX_ROWS = 64;
 
-template <int HEAD_DIM, int BLOCK_SIZE>
+template <int HEAD_SIZE, int BLOCK_SIZE>
 __global__ void paged_attention_kernel(
-    const float* query, int q_stride,  // [tokens][q_stride]; head h at column h*HEAD_DIM
-    const float* kv_layer, int num_blocks, int num_kv_heads, int num_q_heads,
-    const int* query_start_loc, const int* seq_lens, const int* block_table,
-    int max_blocks_per_req, const int* tile_req, const int* tile_start, int tokens_per_tile,
-    float scale, float* out, int out_stride) {
-  __shared__ float Qs[MAX_ROWS][HEAD_DIM];
-  __shared__ float Os[MAX_ROWS][HEAD_DIM];
-  __shared__ float Ks[BLOCK_SIZE][HEAD_DIM + 1];  // +1 avoids bank conflicts in step b
-  __shared__ float Vs[BLOCK_SIZE][HEAD_DIM];
-  __shared__ float Ps[MAX_ROWS][BLOCK_SIZE];      // scores, then probabilities
+    float* output, int output_stride,  // [num_tokens][output_stride]
+    const float* query, int q_stride,  // [num_tokens][q_stride]; head h at column h*HEAD_SIZE
+    const float* key_cache,            // [num_blocks][BLOCK_SIZE][num_kv_heads][HEAD_SIZE]
+    const float* value_cache,          // same layout as key_cache
+    int num_q_heads, int num_kv_heads, // num_q_heads = number of query heads
+    const int* query_start_loc,        // [num_seqs + 1]
+    const int* seq_lens,               // [num_seqs]
+    const int* block_table,            // [num_seqs][max_num_blocks_per_seq]
+    int max_num_blocks_per_seq, float scale) {
+  __shared__ float Qs[MAX_ROWS][HEAD_SIZE];
+  __shared__ float Os[MAX_ROWS][HEAD_SIZE];
+  __shared__ float Ks[BLOCK_SIZE][HEAD_SIZE + 1];  // +1 avoids bank conflicts in step b
+  __shared__ float Vs[BLOCK_SIZE][HEAD_SIZE];
+  __shared__ float Ps[MAX_ROWS][BLOCK_SIZE];       // scores, then probabilities
   __shared__ float row_m[MAX_ROWS], row_l[MAX_ROWS], row_alpha[MAX_ROWS];
-  __shared__ int row_pos[MAX_ROWS];               // query position, -1 = unused row
+  __shared__ int row_pos[MAX_ROWS];                // query position, -1 = unused row
 
-  const int tid = threadIdx.x, NT = blockDim.x;
-  const int kvh = blockIdx.y;
-  const int group = num_q_heads / num_kv_heads;
-  const int rows = tokens_per_tile * group;
+  const int tid = threadIdx.x, NTHREADS = blockDim.x;
+  const int num_q_heads_per_kv = num_q_heads / num_kv_heads;
+  const int tokens_per_tile = MAX_ROWS / num_q_heads_per_kv;
+  const int NROWS = tokens_per_tile * num_q_heads_per_kv;
 
-  const int req = tile_req[blockIdx.x];
-  const int q_begin = query_start_loc[req];
-  const int q_len = query_start_loc[req + 1] - q_begin;
-  const int ctx_len = seq_lens[req] - q_len;  // tokens cached before this step
-  const int t0 = tile_start[blockIdx.x];      // first query token of this tile
-  const int n_tok = imin(tokens_per_tile, q_len - t0);
-  const int* bt = block_table + (size_t)req * max_blocks_per_req;
+  // Which tile of tokens
+  const int tile_idx = blockIdx.x;
+
+  // This kernel may handle a batch of different sequences,
+  // blockIdx.y identifies which sequence this CTA handles.
+  const int seq_idx = blockIdx.y;
+
+  // blockIdx.z identifies which kv head this CTA handles
+  const int kv_head_idx = blockIdx.z;
+
+  // query_start_loc is an array of cumulative sequence lengths.
+  // For example, given a batch of 3 sequences with lengths 40, 7, 20,
+  // query_start_loc starts with 0, then 40 + 0 = 40, then 7 + 40 = 47, finally 20 + 47 = 67
+  // => query_start_loc = [0, 40, 47, 67]
+  const int query_start = query_start_loc[seq_idx];
+  const int query_len = query_start_loc[seq_idx + 1] - query_start;
+
+  // Since one CTA handles `tokens_per_tile` tokens that belongs to the same sequence, 
+  // we can derive the position of the first token of this tile from `tile_idx * tokens_per_tile`
+  const int tile_start = tile_idx * tokens_per_tile;
+
+  // This tile of tokens doesn't belong to this sequence
+  // See README.md
+  if (tile_start >= query_len) return;  // this sequence is shorter: no work (whole block exits)
+
+  const int seq_len = seq_lens[seq_idx];
+
+  // For prefill phase, context_len = 0?
+  const int context_len = seq_len - query_len;  // keys before the first query
+
+  // The actual number of tokens that this tile contains
+  // Given query_len = 40, tokens_per_tile = 16
+  //   tile_start =  0, query_len - tile_start = 40 -> num_tile_tokens = 16
+  //   tile_start = 16, query_len - tile_start = 24 -> num_tile_tokens = 16
+  //   tile_start = 32, query_len - tile_start =  8 -> num_tile_tokens =  8
+  const int num_tile_tokens = imin(tokens_per_tile, query_len - tile_start);
+
+  // block_table includes blocks for all sequences.
+  // Each sequence occupies `max_num_blocks_per_seq` slots of `block_table`.
+  const int* block_table_row = block_table + (size_t)seq_idx * max_num_blocks_per_seq;
+
+  const int kv_token_stride = num_kv_heads * HEAD_SIZE;  // one slot
+  const int kv_block_stride = BLOCK_SIZE * kv_token_stride;
 
   // Load the Q tile, clear the accumulator and per-row softmax state.
-  for (int i = tid; i < rows * HEAD_DIM; i += NT) {
-    const int r = i / HEAD_DIM, d = i % HEAD_DIM;
-    const int tok = r / group, h = kvh * group + r % group;
-    Qs[r][d] = tok < n_tok ? query[(size_t)(q_begin + t0 + tok) * q_stride + h * HEAD_DIM + d] : 0.f;
+  // One CTA has NTHREADS and they share NROWS * HEAD_SIZE works.
+  for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
+    const int r = i / HEAD_SIZE, d = i % HEAD_SIZE;
+
+    // One token contributes 4 rows and tokens are consecutive,
+    //   token 0 maps with rows 0-3
+    //   token 1 maps with rows 4-7
+    //   ...
+    const int tok = r / num_q_heads_per_kv;
+
+    // 
+    const int head_idx = kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv;
+    Qs[r][d] = tok < num_tile_tokens
+                   ? query[(size_t)(query_start + tile_start + tok) * q_stride + head_idx * HEAD_SIZE + d]
+                   : 0.f;
     Os[r][d] = 0.f;
   }
-  for (int r = tid; r < rows; r += NT) {
-    const int tok = r / group;
-    row_pos[r] = tok < n_tok ? ctx_len + t0 + tok : -1;
+  for (int r = tid; r < NROWS; r += NTHREADS) {
+    const int tok = r / num_q_heads_per_kv;
+    row_pos[r] = tok < num_tile_tokens ? context_len + tile_start + tok : -1;
     row_m[r] = -INFINITY;
     row_l[r] = 0.f;
   }
   __syncthreads();
 
-  const int kv_len = ctx_len + t0 + n_tok;  // keys seen by the tile's last token
-  const int n_blocks = (kv_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+  const int num_keys = context_len + tile_start + num_tile_tokens;  // seen by the tile's last query
+  const int num_kv_blocks = (num_keys + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-  for (int lb = 0; lb < n_blocks; ++lb) {
+  for (int logical_block = 0; logical_block < num_kv_blocks; ++logical_block) {
     // a. logical block -> physical block, stage K and V for our KV head
-    const int pb = bt[lb];
-    for (int i = tid; i < BLOCK_SIZE * HEAD_DIM; i += NT) {
-      const int o = i / HEAD_DIM, d = i % HEAD_DIM;
-      Ks[o][d] = kv_layer[kv_index(0, pb, o, kvh, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM) + d];
-      Vs[o][d] = kv_layer[kv_index(1, pb, o, kvh, num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_DIM) + d];
+    const int physical_block = block_table_row[logical_block];
+    const size_t block_base = (size_t)physical_block * kv_block_stride + kv_head_idx * HEAD_SIZE;
+    for (int i = tid; i < BLOCK_SIZE * HEAD_SIZE; i += NTHREADS) {
+      const int o = i / HEAD_SIZE, d = i % HEAD_SIZE;
+      Ks[o][d] = key_cache[block_base + (size_t)o * kv_token_stride + d];
+      Vs[o][d] = value_cache[block_base + (size_t)o * kv_token_stride + d];
     }
     __syncthreads();
 
     // b. S = Q . K^T * scale; masked (future or unused) entries get -inf
-    for (int i = tid; i < rows * BLOCK_SIZE; i += NT) {
+    for (int i = tid; i < NROWS * BLOCK_SIZE; i += NTHREADS) {
       const int r = i / BLOCK_SIZE, o = i % BLOCK_SIZE;
-      const int key_pos = lb * BLOCK_SIZE + o;
+      const int key_pos = logical_block * BLOCK_SIZE + o;
       float s = -INFINITY;
       if (row_pos[r] >= 0 && key_pos <= row_pos[r]) {
         float acc = 0.f;
-        for (int d = 0; d < HEAD_DIM; ++d) acc += Qs[r][d] * Ks[o][d];
+        for (int d = 0; d < HEAD_SIZE; ++d) acc += Qs[r][d] * Ks[o][d];
         s = acc * scale;
       }
       Ps[r][o] = s;
@@ -211,7 +299,7 @@ __global__ void paged_attention_kernel(
     __syncthreads();
 
     // c. online softmax, one thread per row
-    for (int r = tid; r < rows; r += NT) {
+    for (int r = tid; r < NROWS; r += NTHREADS) {
       float m_new = row_m[r];
       for (int o = 0; o < BLOCK_SIZE; ++o) m_new = fmaxf(m_new, Ps[r][o]);
       float alpha = 1.f, sum = 0.f;
@@ -232,8 +320,8 @@ __global__ void paged_attention_kernel(
     __syncthreads();
 
     // d. O = O * alpha + P . V
-    for (int i = tid; i < rows * HEAD_DIM; i += NT) {
-      const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+    for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
+      const int r = i / HEAD_SIZE, d = i % HEAD_SIZE;
       float acc = Os[r][d] * row_alpha[r];
       for (int o = 0; o < BLOCK_SIZE; ++o) acc += Ps[r][o] * Vs[o][d];
       Os[r][d] = acc;
@@ -241,13 +329,32 @@ __global__ void paged_attention_kernel(
     __syncthreads();  // Ks/Vs/Ps get overwritten by the next block
   }
 
-  // Normalize and write [token][q_head][d].
-  for (int i = tid; i < rows * HEAD_DIM; i += NT) {
-    const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+  // Normalize and write [token][head][d].
+  for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
+    const int r = i / HEAD_SIZE, d = i % HEAD_SIZE;
     if (row_pos[r] < 0) continue;
-    const int tok = r / group, h = kvh * group + r % group;
-    out[(size_t)(q_begin + t0 + tok) * out_stride + h * HEAD_DIM + d] = Os[r][d] / row_l[r];
+    const int tok = r / num_q_heads_per_kv;
+    const int head_idx = kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv;
+    output[(size_t)(query_start + tile_start + tok) * output_stride + head_idx * HEAD_SIZE + d] =
+        Os[r][d] / row_l[r];
   }
+}
+
+// Host-side launcher. Splits the layer's kv_cache into key_cache and
+// value_cache (vLLM: kv_cache.unbind(0)) and sizes the grid from max_query_len.
+void paged_attention(float* output, int output_stride, const float* query, int q_stride,
+                     const float* kv_cache, int num_blocks, int num_q_heads, int num_kv_heads,
+                     const int* query_start_loc, const int* seq_lens, const int* block_table,
+                     int max_num_blocks_per_seq, int num_seqs, int max_query_len, float scale) {
+  const float* key_cache = kv_cache;
+  const float* value_cache = kv_cache + (size_t)num_blocks * kBlockSize * num_kv_heads * kHeadDim;
+  const int tokens_per_tile = MAX_ROWS / (num_q_heads / num_kv_heads);
+  const dim3 grid(cdiv(max_query_len, tokens_per_tile), num_seqs, num_kv_heads);
+  paged_attention_kernel<kHeadDim, kBlockSize><<<grid, NUM_THREADS>>>(
+    output, output_stride, query, q_stride, key_cache, value_cache, 
+    num_q_heads, num_kv_heads, query_start_loc, seq_lens, block_table, 
+    max_num_blocks_per_seq, scale
+  );
 }
 
 // ================================================================ host side
@@ -330,7 +437,9 @@ struct Scheduled {
 };
 
 struct AttnMetadata {
-  int num_reqs = 0, num_actual_tokens = 0, num_tokens = 0, tokens_per_tile = 0;
+  int num_reqs = 0, num_actual_tokens = 0, num_tokens = 0;
+  int max_query_len = 0;              // longest request's new tokens this step
+
   // Since the `positions` vector below includes positions of tokens request-by-request.
   // This `query_start_loc` remembers the start location of each request.
   // Given a request index, we can derive its start location in the `positions` vector.
@@ -340,14 +449,17 @@ struct AttnMetadata {
   std::vector<int> block_table;       // [num_reqs][max_blocks_per_req]
   std::vector<int> positions;         // [num_tokens]
   std::vector<int64_t> slot_mapping;  // [num_tokens], -1 = padding
-  std::vector<int> tile_req, tile_start;  // one entry per attention thread block
 };
 
 AttnMetadata build_metadata(const std::vector<Scheduled>& batch, const Config& c, int pad_to) {
   AttnMetadata md;
   const int mbpr = c.max_blocks_per_req();
   md.num_reqs = (int)batch.size();
-  md.tokens_per_tile = MAX_ROWS / (c.num_q_heads / c.num_kv_heads);
+
+  // The GQA group size `num_q_heads / num_kv_heads`: how many query heads share each KV head.
+  // A thread block handles one KV head, so each token brings `num_q_heads / num_kv_heads` rows to it.
+  // md.tokens_per_tile = MAX_ROWS / (c.num_q_heads / c.num_kv_heads);
+
   md.query_start_loc.push_back(0);
   md.block_table.assign((size_t)md.num_reqs * mbpr, 0);
 
@@ -363,18 +475,16 @@ AttnMetadata build_metadata(const std::vector<Scheduled>& batch, const Config& c
       md.slot_mapping.push_back(slot);
     }
 
-    for (int t0 = 0; t0 < req.n_new_tokens; t0 += md.tokens_per_tile) {
-      md.tile_req.push_back(ridx);
-      md.tile_start.push_back(t0);
-    }
-
+    md.max_query_len = std::max(md.max_query_len, req.n_new_tokens);
     md.query_start_loc.push_back((int)md.positions.size());
     md.seq_lens.push_back(req.n_computed_tokens + req.n_new_tokens);
   }
+
   md.num_actual_tokens = (int)md.positions.size();
   md.num_tokens = cdiv(md.num_actual_tokens, pad_to) * pad_to;
   md.positions.resize(md.num_tokens, 0);
   md.slot_mapping.resize(md.num_tokens, -1);
+
   return md;
 }
 
@@ -540,9 +650,6 @@ struct Engine {
     // `offset = pos % block_size`, where `pos` is position of a token in a sequence.
     d_slots.copy_h2d(md.slot_mapping);
 
-    d_tile_req.copy_h2d(md.tile_req);
-    d_tile_start.copy_h2d(md.tile_start);
-
     // Total number of tokens (padded to multiple of 8) for this batch of requests
     const int T = md.num_tokens;
 
@@ -561,7 +668,11 @@ struct Engine {
     // Head Dimension
     const int HD = cfg.head_dim;
 
-    const int num_tiles = (int)md.tile_req.size();
+    assert(QH % KH == 0 && "query heads should be divisible by kv heads");
+    const int GQA = QH / KH;
+
+    // NOTE: MAX_ROWS is not required to be divisible by GQA
+    const int tiles_per_req = cdiv(md.max_query_len, MAX_ROWS / GQA);
 
     // Why scaling is needed?
     // 
@@ -610,11 +721,11 @@ struct Engine {
       CUDA_CHECK(cudaGetLastError());
 
       // 3. Paged attention, reading Q from the first columns of QKV.
-      const dim3 attn_grid(num_tiles, KH);
-      paged_attention_kernel<kHeadDim, kBlockSize><<<attn_grid, ATTN_THREADS>>>(
-        d_qkv.ptr, QKV, d_kv[layer], cfg.num_blocks, KH, QH, d_qsl.ptr, d_seq.ptr, d_bt.ptr, 
-        cfg.max_blocks_per_req(), d_tile_req.ptr, d_tile_start.ptr, md.tokens_per_tile, scale, d_out.ptr, QH * HD
-      );
+      paged_attention(/*output=*/d_out.ptr, QH * HD, /*query=*/d_qkv.ptr, QKV,
+                      /*kv_cache=*/d_kv[layer], cfg.num_blocks, QH, KH,
+                      /*query_start_loc=*/d_qsl.ptr, /*seq_lens=*/d_seq.ptr,
+                      /*block_table=*/d_bt.ptr, cfg.max_blocks_per_req(), md.num_reqs,
+                      /*max_query_len=*/md.max_query_len, scale);
       CUDA_CHECK(cudaGetLastError());
       CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -659,8 +770,8 @@ struct Engine {
 
     std::printf("step %2d: %2d tokens (+%d pad), %2d attn tiles, free blocks %2d, "
                 "max|err| qkv %.1e attn %.1e  [",
-                step_no, md.num_actual_tokens, md.num_tokens - md.num_actual_tokens, num_tiles,
-                cache_mgr.num_free_blocks(), step_gemm, step_attn);
+                step_no, md.num_actual_tokens, md.num_tokens - md.num_actual_tokens,
+                tiles_per_req, cache_mgr.num_free_blocks(), step_gemm, step_attn);
     for (size_t i = 0; i < batch.size(); ++i)
       std::printf("%s%s:%d", i ? " " : "", batch[i].req->name.c_str(), batch[i].req->n_new_tokens);
     std::printf("]\n");

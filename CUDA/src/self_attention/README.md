@@ -105,3 +105,108 @@ It is `model.embed_tokens.weight`, stored in **`model-00001-of-00004.safetensors
 ```bash
 find ${HOME}/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct/snapshots/0e9e39f249a16976918f6564b8830bc894c89659/model-00001-of-00004.safetensors
 ```
+
+# paged_attention_gpu.cu
+## Tiling logic
+The kernel tiles in **two directions**. Those two lines set up the first one: how queries are split into tiles, one tile per thread block. Inside each tile, a loop then walks over keys one KV block at a time.
+
+### 1. One thread block's job
+
+One thread block handles **one sequence × one KV head × a run of consecutive query tokens**:
+
+```
+num_queries_per_kv = num_heads / num_kv_heads = 8 / 2 = 4
+tokens_per_tile    = MAX_ROWS / num_queries_per_kv = 64 / 4 = 16
+```
+
+- `num_queries_per_kv`: 4 query heads share each KV head, so every token brings 4 rows to this block.
+- `tokens_per_tile`: the block has 64 row slots, so 16 tokens fit.
+
+This tile shape is chosen so that **every row needs the same K and V**: same sequence, same KV head. A K/V block loaded once is used by all 64 rows.
+
+### 2. Cutting a sequence into tiles
+
+`blockIdx.x` picks the tile:
+
+```
+tile_start      = blockIdx.x × 16
+num_tile_tokens = min(16, query_len − tile_start)   ← the last tile can be partial
+```
+
+For step 1 (A = 40, B = 7, C = 23 new tokens), `max_query_len = 40`, so each sequence gets `ceil(40 / 16) = 3` tiles. The grid is 3 × 3 sequences × 2 KV heads = 18 blocks:
+
+| blockIdx.x | A (40) | B (7) | C (23) |
+|---|---|---|---|
+| 0 | tokens 0–15 (64 rows) | tokens 0–6 (28 rows) | tokens 0–15 (64 rows) |
+| 1 | tokens 16–31 (64 rows) | exits | tokens 16–22 (28 rows) |
+| 2 | tokens 32–39 (32 rows) | exits | exits |
+
+Partial tiles leave some rows unused (`row_pos = −1`). Tiles that start past the sequence's end exit immediately.
+
+### 3. Second tiling: walking the keys
+
+Inside a tile, keys are processed one KV block (16 keys) at a time. Each pass is a small matrix multiply out of shared memory:
+
+```
+Qs [64 rows × 64]  ·  Ks [16 keys × 64]ᵀ  →  Ps [64 × 16 scores]
+```
+
+How many blocks a tile visits depends on its **last** query, because of the causal mask:
+
+```
+num_keys      = context_len + tile_start + num_tile_tokens
+num_kv_blocks = ceil(num_keys / 16)
+```
+
+For A's tiles (context_len = 0 in prefill):
+
+```
+                       key block 0   key block 1   key block 2
+tile 0 (tok 0–15)      [  ◣  ]
+tile 1 (tok 16–31)     [ ███ ]       [  ◣  ]
+tile 2 (tok 32–39)     [ ███ ]       [ ███ ]       [ ◣ ]
+
+███ = fully visible     ◣ = diagonal block, partly masked
+```
+
+Later tiles do more work, and blocks above the diagonal are never visited at all, which is where causal attention saves about half the compute. In decode, `context_len` is large and the single query sees the whole history, so its one tile walks every block.
+
+**Why tile 0 (tok 0–15) cannot see full key block 0?**
+Tile 0 loads all of key block 0, and every key in it is visible to at least one query. But the causal mask applies **per query**, and each query sees a different amount:
+
+```
+query 0   sees key 0                     (1 key)
+query 1   sees keys 0–1                  (2 keys)
+…
+query 15  sees keys 0–15                 (all 16)
+```
+
+Laid out as the 16 × 16 score block (✓ = visible, · = masked to −∞), shown here for the first 4 queries and keys:
+
+```
+           key 0  key 1  key 2  key 3 …
+query 0      ✓      ·      ·      ·
+query 1      ✓      ✓      ·      ·
+query 2      ✓      ✓      ✓      ·
+query 3      ✓      ✓      ✓      ✓
+…
+```
+
+Only the bottom row (query 15) sees the whole block. Above the diagonal, 120 of the 256 scores are masked, which is why it's labelled "diagonal, partly masked". In the kernel that's the check `key_pos <= row_pos[r]` in step b.
+
+The "all visible" blocks are different. In tile 1, every query (16–31) comes after every key in block 0 (0–15), so no score there needs masking.
+
+Here are two diagrams, one for each direction of tiling. First, how the grid splits queries into tiles, using step 1 (A = 40, B = 7, C = 23 new tokens):
+<img src="./images/token_tiles.png">
+
+Second, what each of A's tiles does inside: it walks the key blocks, and the causal mask decides how many it visits.
+<img src="./images/kv_tiles.png">
+
+Together, the first diagram decides which rows a thread block owns, and the second decides how much of the cache each block reads. In decode, `context_len` is large, so a single tile's row in the second diagram would be all coral up to one final diagonal block.
+
+### 4. Why tile like this
+
+- **Reuse:** each K/V block is loaded from the cache once per tile and shared by up to 64 rows. With one block per row, it would be loaded 64 times.
+- **Fits in shared memory:** 64 rows is the most that fits in 48 KB with head size 64 (the 46,144 bytes from before).
+- **Parallelism:** tiles from different sequences, KV heads and positions are independent, so they run on different processors at the same time.
+
