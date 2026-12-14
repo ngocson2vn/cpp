@@ -1,6 +1,6 @@
 # Multiprocessing Queues
 Below is a diagram of the processes and the two queues. Solid arrows show data moving. Dashed arrows show one step waiting for another to finish.
-<img src="./images/mp_queue.png" />
+<img src="./images/mp_queue.png" width="60%" />
 
 The problem is the chain of dashed arrows. Follow it from `p.join()`:
 

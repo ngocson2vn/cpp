@@ -12,7 +12,7 @@ def worker(jobs: mp.Queue, rets: mp.Queue):
   rets.put(arr.sum())
   del arr
   shm.close()
-  
+
 
 def main():
   NPROCS = 128

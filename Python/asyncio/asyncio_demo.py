@@ -1,5 +1,6 @@
 import asyncio
 
+
 async def fetch_data(id, timeout):
   print(f"Executing fetch_data({id})")
 
@@ -13,11 +14,12 @@ async def fetch_data(id, timeout):
   print(f"Resuming fetch_data({id})")
   return f"Data {id}"
 
+
 async def main():
   # asyncio.create_task() creates a asyncio.Task object 
   # and then put it into the event loop's ready queue immediately.
   # Meaning: the created task is ready to be executed by the event loop.
-  task1 = asyncio.create_task(fetch_data(id=1, timeout=30))
+  task1 = asyncio.create_task(fetch_data(id=1, timeout=60))
   print("Created task1\n")
 
   print("await fetch_data(2)")
@@ -32,7 +34,7 @@ async def main():
   # Later, the event loop will resume this coroutine here.
   # Therefore, fetch_data() will be resumed and finally it will return "Data 2",
   # which will be assigned to res2
-  res2 = await fetch_data(id=2, timeout=3)
+  res2 = await fetch_data(id=2, timeout=30)
   print(f"res2 = {res2}\n")
 
   print("Waiting task1")
