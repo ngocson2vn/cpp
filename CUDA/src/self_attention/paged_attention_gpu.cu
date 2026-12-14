@@ -132,7 +132,7 @@ __global__ void reshape_and_cache_kernel(const float* key, const float* value, i
 // ------------------------------------------------- 3. paged attention
 // Names follow vLLM. Arguments use the FlashAttention backend's metadata names
 // (vllm/v1/attention/backends/flash_attn.py); index variables follow vLLM's
-// paged-attention CUDA kernel (seq_idx, kv_head_idx, num_q_heads_per_kv, ...).
+// paged-attention CUDA kernel (seq_idx, kv_head_idx, num_gqa, ...).
 //
 //   query_start_loc  [num_seqs + 1]  where each sequence's queries start
 //                                    (FlashAttention: cu_seqlens_q)
@@ -152,11 +152,11 @@ __global__ void reshape_and_cache_kernel(const float* key, const float* value, i
 // Sequences shorter than the longest one get some tiles with no work; those
 // thread blocks exit immediately (as FlashAttention's varlen kernels do).
 //
-// A tile holds tokens_per_tile = MAX_ROWS / num_q_heads_per_kv query tokens of
+// A tile holds tokens_per_tile = MAX_ROWS / num_gqa query tokens of
 // ONE sequence, for the query heads that share KV head kv_head_idx. That is up
 // to MAX_ROWS query rows:
-//     row r  <->  token (tile_start + r / num_q_heads_per_kv),
-//                 head  (kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv)
+//     row r  <->  token (tile_start + r / num_gqa),
+//                 head  (kv_head_idx * num_gqa + r % num_gqa)
 // so each K/V block is loaded once and reused by every row (GQA reuse).
 //
 // For each of the sequence's KV blocks, in logical order:
@@ -196,9 +196,9 @@ __global__ void paged_attention_kernel(
   __shared__ int row_pos[MAX_ROWS];                // query position, -1 = unused row
 
   const int tid = threadIdx.x, NTHREADS = blockDim.x;
-  const int num_q_heads_per_kv = num_q_heads / num_kv_heads;
-  const int tokens_per_tile = MAX_ROWS / num_q_heads_per_kv;
-  const int NROWS = tokens_per_tile * num_q_heads_per_kv;
+  const int num_gqa = num_q_heads / num_kv_heads;
+  const int tokens_per_tile = MAX_ROWS / num_gqa;
+  const int NROWS = tokens_per_tile * num_gqa;
 
   // Which tile of tokens
   const int tile_idx = blockIdx.x;
@@ -227,7 +227,9 @@ __global__ void paged_attention_kernel(
 
   const int seq_len = seq_lens[seq_idx];
 
-  // For prefill phase, context_len = 0?
+  // For an ordinary prefill where the whole prompt is processed in one step. 
+  // Nothing is cached before it, so seq_len == query_len and context_len = 0. 
+  // Step 1 in the program is like that: req0 has 40 − 40 = 0.
   const int context_len = seq_len - query_len;  // keys before the first query
 
   // The actual number of tokens that this tile contains
@@ -242,32 +244,55 @@ __global__ void paged_attention_kernel(
   const int* block_table_row = block_table + (size_t)seq_idx * max_num_blocks_per_seq;
 
   const int kv_token_stride = num_kv_heads * HEAD_SIZE;  // one slot
+
+  // One K or V block consists of `BLOCK_SIZE * kv_token_stride` elements
   const int kv_block_stride = BLOCK_SIZE * kv_token_stride;
 
   // Load the Q tile, clear the accumulator and per-row softmax state.
   // One CTA has NTHREADS and they share NROWS * HEAD_SIZE works.
   for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
+    // i represent the index of one element in the query tensor.
     const int r = i / HEAD_SIZE, d = i % HEAD_SIZE;
 
     // One token contributes 4 rows and tokens are consecutive,
     //   token 0 maps with rows 0-3
     //   token 1 maps with rows 4-7
     //   ...
-    const int tok = r / num_q_heads_per_kv;
+    const int row_token_idx = r / num_gqa;
 
-    // 
-    const int head_idx = kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv;
-    Qs[r][d] = tok < num_tile_tokens
-                   ? query[(size_t)(query_start + tile_start + tok) * q_stride + head_idx * HEAD_SIZE + d]
-                   : 0.f;
+    // For any token, its query head indices depend on `kv_head_idx`
+    // kv_head_idx = 0
+    //   r =   0..3 -> head_idx = 0..3 
+    //   r =   4..7 -> head_idx = 0..3
+    //   r =  8..11 -> head_idx = 0..3
+    //   r = 12..15 -> head_idx = 0..3
+    // kv_head_idx = 1
+    //   r =   0..3 -> head_idx = 4..7 = 4 + r % 4
+    //   r =   4..7 -> head_idx = 4..7 = 4 + r % 4
+    //   r =  8..11 -> head_idx = 4..7 = 4 + r % 4
+    //   r = 12..15 -> head_idx = 4..7 = 4 + r % 4
+    const int head_idx = kv_head_idx * num_gqa + r % num_gqa;
+
+    // query.shape = [num_tokens, q_stride], where num_tokens is total number of tokens in this batch of sequences
+    // query_start: the start location of this sequence within this batch
+    // tile_start: tile_idx * tokens_per_tile, which is the start location of this tile within this sequence
+    // row_token_idx: is the token index within this tile
+    auto token_idx = (size_t)(query_start + tile_start + row_token_idx);
+    auto query_elem_idx = token_idx * q_stride + head_idx * HEAD_SIZE + d;
+
+    // If row_token_idx >= num_tile_tokens, then this element should be the padding
+    Qs[r][d] = row_token_idx < num_tile_tokens ? query[query_elem_idx] : 0.f;
+
     Os[r][d] = 0.f;
   }
+
   for (int r = tid; r < NROWS; r += NTHREADS) {
-    const int tok = r / num_q_heads_per_kv;
-    row_pos[r] = tok < num_tile_tokens ? context_len + tile_start + tok : -1;
+    const int row_token_idx = r / num_gqa;
+    row_pos[r] = row_token_idx < num_tile_tokens ? context_len + tile_start + row_token_idx : -1;
     row_m[r] = -INFINITY;
     row_l[r] = 0.f;
   }
+
   __syncthreads();
 
   const int num_keys = context_len + tile_start + num_tile_tokens;  // seen by the tile's last query
@@ -282,6 +307,7 @@ __global__ void paged_attention_kernel(
       Ks[o][d] = key_cache[block_base + (size_t)o * kv_token_stride + d];
       Vs[o][d] = value_cache[block_base + (size_t)o * kv_token_stride + d];
     }
+
     __syncthreads();
 
     // b. S = Q . K^T * scale; masked (future or unused) entries get -inf
@@ -296,6 +322,7 @@ __global__ void paged_attention_kernel(
       }
       Ps[r][o] = s;
     }
+
     __syncthreads();
 
     // c. online softmax, one thread per row
@@ -317,6 +344,7 @@ __global__ void paged_attention_kernel(
       row_l[r] = row_l[r] * alpha + sum;
       row_m[r] = m_new;
     }
+
     __syncthreads();
 
     // d. O = O * alpha + P . V
@@ -326,6 +354,7 @@ __global__ void paged_attention_kernel(
       for (int o = 0; o < BLOCK_SIZE; ++o) acc += Ps[r][o] * Vs[o][d];
       Os[r][d] = acc;
     }
+
     __syncthreads();  // Ks/Vs/Ps get overwritten by the next block
   }
 
@@ -333,9 +362,9 @@ __global__ void paged_attention_kernel(
   for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
     const int r = i / HEAD_SIZE, d = i % HEAD_SIZE;
     if (row_pos[r] < 0) continue;
-    const int tok = r / num_q_heads_per_kv;
-    const int head_idx = kv_head_idx * num_q_heads_per_kv + r % num_q_heads_per_kv;
-    output[(size_t)(query_start + tile_start + tok) * output_stride + head_idx * HEAD_SIZE + d] =
+    const int row_token_idx = r / num_gqa;
+    const int head_idx = kv_head_idx * num_gqa + r % num_gqa;
+    output[(size_t)(query_start + tile_start + row_token_idx) * output_stride + head_idx * HEAD_SIZE + d] =
         Os[r][d] / row_l[r];
   }
 }
