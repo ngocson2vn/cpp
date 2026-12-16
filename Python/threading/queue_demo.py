@@ -10,15 +10,18 @@ class Event(object):
   def fire(self):
     self.status = True
 
-  def fired(self):
+  def done(self):
     return self.status
+
+# Global event object
+event = Event()
 
 def producer(n: int, jobs: Queue):
   for i in range(n):
     jobs.put(i)
   jobs.put(None)
 
-def consumer(jobs: Queue, event: Event):
+def consumer(jobs: Queue):
   while True:
     try:
       job_id = jobs.get(timeout=0.1)
@@ -28,7 +31,7 @@ def consumer(jobs: Queue, event: Event):
         return
       print(f"Processed job {job_id}")
     except queue.Empty:
-      if event.fired():
+      if event.done():
         return
       time.sleep(0.1)
 
@@ -39,11 +42,9 @@ def main():
   # One producer thread
   threads.append(threading.Thread(target=producer, args=(1000, jobs, )))
 
-  event = Event()
-
   # 10 consumer threads
   threads.extend([
-    threading.Thread(target=consumer, args=(jobs, event, ))
+    threading.Thread(target=consumer, args=(jobs, ))
     for _ in range(10)
   ])
 
