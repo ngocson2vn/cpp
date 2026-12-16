@@ -7,7 +7,7 @@
 //   Run:    ./paged_attention
 //
 // What runs on the GPU, per layer, per scheduler step:
-//   1. gemm_tiled               X[T, hidden] . W_qkv[hidden, (QH+2*KH)*HD] -> QKV[T, ...]
+//   1. gemm_tiled               X[TOTAL_TOKENS, hidden] . W_qkv[hidden, (QUERY_HEADS+2*KV_HEADS)*HEAD_SIZE] -> QKV[TOTAL_TOKENS, ...]
 //                               classic 16x16 shared-memory tiled GEMM (no tensor cores)
 //   2. reshape_and_cache_kernel writes each token's new K/V into its slot
 //                               (vLLM: csrc/cache_kernels.cu, reshape_and_cache_flash)
@@ -57,13 +57,13 @@ constexpr int kBlockSize = 16;
 struct Config {
   int num_layers = 4;
   int num_q_heads = 32;
-  int num_kv_heads = 8;  // GQA: 4 query heads share each KV head
+  int num_kv_heads = 8;  // GQA_SIZE: 4 query heads share each KV head
   int head_dim = kHeadDim;
   int block_size = kBlockSize;
   int num_blocks = 8;   // size of the pool (fixed at startup)
   int max_model_len = 256;
   int d_model() const { return num_q_heads * head_dim; }
-  int qkv_dim() const { return (num_q_heads + 2 * num_kv_heads) * head_dim; }
+  int qkv_size() const { return (num_q_heads + 2 * num_kv_heads) * head_dim; }
   int max_blocks_per_req() const { return cdiv(max_model_len, block_size); }
 };
 
@@ -132,7 +132,7 @@ __global__ void reshape_and_cache_kernel(const float* key, const float* value, i
 // ------------------------------------------------- 3. paged attention
 // Names follow vLLM. Arguments use the FlashAttention backend's metadata names
 // (vllm/v1/attention/backends/flash_attn.py); index variables follow vLLM's
-// paged-attention CUDA kernel (seq_idx, kv_head_idx, GQA, ...).
+// paged-attention CUDA kernel (seq_idx, kv_head_idx, GQA_SIZE, ...).
 //
 //   query_start_loc  [num_seqs + 1]  where each sequence's queries start
 //                                    (FlashAttention: cu_seqlens_q)
@@ -152,12 +152,12 @@ __global__ void reshape_and_cache_kernel(const float* key, const float* value, i
 // Sequences shorter than the longest one get some tiles with no work; those
 // thread blocks exit immediately (as FlashAttention's varlen kernels do).
 //
-// A tile holds tokens_per_tile = MAX_ROWS / GQA query tokens of
+// A tile holds tokens_per_tile = MAX_ROWS / GQA_SIZE query tokens of
 // ONE sequence, for the query heads that share KV head kv_head_idx. That is up
 // to MAX_ROWS query rows:
-//     row <->  token (tile_start + row / GQA),
-//              head  (kv_head_idx * GQA + row % GQA)
-// so each K/V block is loaded once and reused by every row (GQA reuse).
+//     row <->  token (tile_start + row / GQA_SIZE),
+//              head  (kv_head_idx * GQA_SIZE + row % GQA_SIZE)
+// so each K/V block is loaded once and reused by every row (GQA_SIZE reuse).
 //
 // For each of the sequence's KV blocks, in logical order:
 //   a. look up the physical block in the block table, stage its K and V in smem
@@ -176,6 +176,9 @@ constexpr int NUM_THREADS = 128;
 // `cdiv(MAX_ROWS, num_q_heads // num_kv_heads)` different tokens.
 constexpr int MAX_ROWS = 64;
 
+// output: [TOTAL_TOKENS * QUERY_HEADS * HEAD_SIZE]
+// output_stride = QUERY_HEADS * HEAD_SIZE
+// q_stride = 
 template <int HEAD_SIZE, int BLOCK_SIZE>
 __global__ void paged_attention_kernel(
     float* output, int output_stride,  // [num_tokens][output_stride]
@@ -196,9 +199,9 @@ __global__ void paged_attention_kernel(
   __shared__ int row_pos[MAX_ROWS];                // query position, -1 = unused row
 
   const int tid = threadIdx.x, NTHREADS = blockDim.x;
-  const int GQA = num_q_heads / num_kv_heads;
-  const int tokens_per_tile = MAX_ROWS / GQA;
-  const int NROWS = tokens_per_tile * GQA;
+  const int GQA_SIZE = num_q_heads / num_kv_heads;
+  const int tokens_per_tile = MAX_ROWS / GQA_SIZE;
+  const int NROWS = tokens_per_tile * GQA_SIZE;
 
   // Which tile of tokens
   const int tile_idx = blockIdx.x;
@@ -258,7 +261,7 @@ __global__ void paged_attention_kernel(
     //   row 0-3 -> token 0
     //   row 4-7 -> token 1
     //   ...
-    const int row_token_idx = row / GQA;
+    const int row_token_idx = row / GQA_SIZE;
 
     // For any token, its query head indices depend on `kv_head_idx`
     // kv_head_idx = 0
@@ -271,7 +274,7 @@ __global__ void paged_attention_kernel(
     //   row =   4..7 -> query_head_idx = 4..7 = 4 + row % 4
     //   row =  8..11 -> query_head_idx = 4..7 = 4 + row % 4
     //   row = 12..15 -> query_head_idx = 4..7 = 4 + row % 4
-    const int query_head_idx = kv_head_idx * GQA + row % GQA;
+    const int query_head_idx = kv_head_idx * GQA_SIZE + row % GQA_SIZE;
 
     // query.shape = [num_tokens, q_stride], where num_tokens is total number of tokens in this batch of sequences
     // query_start: the start location of this sequence within this batch
@@ -281,7 +284,7 @@ __global__ void paged_attention_kernel(
     auto query_elem_idx = batch_token_idx * q_stride + query_head_idx * HEAD_SIZE + d;
 
     // num_tile_tokens is the actual number of tokens in this tile.
-    // For a sequence of 40 tokens, GQA = 4, and NROWS = 64:
+    // For a sequence of 40 tokens, GQA_SIZE = 4, and NROWS = 64:
     //   tile_idx = 0, num_tile_tokens = 16
     //   tile_idx = 1, num_tile_tokens = 16
     //   tile_idx = 2, num_tile_tokens = 8
@@ -297,7 +300,7 @@ __global__ void paged_attention_kernel(
   // NTHREADS = 128
   // => Only threads 0..63 run this for loop
   for (int row = tid; row < NROWS; row += NTHREADS) {
-    const int row_token_idx = row / GQA;
+    const int row_token_idx = row / GQA_SIZE;
 
     // Compute the token position within this sequence for this row.
     // A group of 4 rows should have the same position.
@@ -399,7 +402,7 @@ __global__ void paged_attention_kernel(
         for (int offset = 0; offset < BLOCK_SIZE; ++offset) {
           Ps[row][offset] = 0.f;
         }
-      } 
+      }
 
       // Compute softmax's numerator values
       else {
@@ -456,8 +459,8 @@ __global__ void paged_attention_kernel(
       continue;
     }
 
-    const int row_token_idx = row / GQA;
-    const int query_head_idx = kv_head_idx * GQA + row % GQA;
+    const int row_token_idx = row / GQA_SIZE;
+    const int query_head_idx = kv_head_idx * GQA_SIZE + row % GQA_SIZE;
     const auto batch_token_idx = (size_t)(query_start + tile_start + row_token_idx);
 
     // output_stride = QUERY_HEADS * HEAD_SIZE
@@ -662,20 +665,20 @@ static void make_hidden(int d_model, int req_id, int pos, int layer, float* x) {
 // // Plain attention for one token and head over a contiguous history.
 // static void naive_attention(const Config& c, const float* q, int kvh, const std::vector<float>& hk,
 //                             const std::vector<float>& hv, int kv_len, float* out) {
-//   const int HD = c.head_dim, row = c.num_kv_heads * HD;
-//   const double scale = 1.0 / std::sqrt((double)HD);
+//   const int HEAD_SIZE = c.head_dim, row = c.num_kv_heads * HEAD_SIZE;
+//   const double scale = 1.0 / std::sqrt((double)HEAD_SIZE);
 //   std::vector<double> s(kv_len);
 //   double mx = -1e300, sum = 0.0;
 //   for (int p = 0; p < kv_len; ++p) {
 //     double dot = 0.0;
-//     for (int d = 0; d < HD; ++d) dot += (double)q[d] * hk[(size_t)p * row + kvh * HD + d];
+//     for (int d = 0; d < HEAD_SIZE; ++d) dot += (double)q[d] * hk[(size_t)p * row + kvh * HEAD_SIZE + d];
 //     s[p] = dot * scale;
 //     mx = std::max(mx, s[p]);
 //   }
 //   for (int p = 0; p < kv_len; ++p) sum += (s[p] = std::exp(s[p] - mx));
-//   for (int d = 0; d < HD; ++d) {
+//   for (int d = 0; d < HEAD_SIZE; ++d) {
 //     double offset = 0.0;
-//     for (int p = 0; p < kv_len; ++p) offset += s[p] / sum * hv[(size_t)p * row + kvh * HD + d];
+//     for (int p = 0; p < kv_len; ++p) offset += s[p] / sum * hv[(size_t)p * row + kvh * HEAD_SIZE + d];
 //     out[d] = (float)o;
 //   }
 // }
@@ -684,7 +687,7 @@ struct Engine {
   Config cfg;
   KVCacheManager cache_mgr;
   std::vector<float*> d_kv;            // per-layer cache tensors, allocated once
-  std::vector<float*> d_w;             // per-layer W_qkv [hidden][qkv_dim]
+  std::vector<float*> d_w;             // per-layer W_qkv [hidden][qkv_size]
   std::vector<std::vector<float>> w;   // host copy for the reference
   DevBuf<float> d_x, d_qkv, d_out;
   DevBuf<int> d_qsl, d_seq, d_bt, d_tile_req, d_tile_start;
@@ -717,20 +720,20 @@ struct Engine {
       // Q.shape = [1, MD]
       //
       // Weight tensor for K
-      // wk.shape = [MD, KH * HD]
+      // wk.shape = [MD, KV_HEADS * HEAD_SIZE]
       // K = x . wk
-      // K.shape = [1, KH * HD]
+      // K.shape = [1, KV_HEADS * HEAD_SIZE]
       //
       // Weight tensor for V
-      // wv.shape = [MD, KH * HD]
+      // wv.shape = [MD, KV_HEADS * HEAD_SIZE]
       // V = x . wv
-      // V.shape = [1, KH * HD]
+      // V.shape = [1, KV_HEADS * HEAD_SIZE]
       //
       // w = torch.cat(wq, wk, wv)
-      // w.shape = [MD, MD + 2 * KH * HD]
+      // w.shape = [MD, MD + 2 * KV_HEADS * HEAD_SIZE]
       // 
-      // CPU QKV weight with shape = [d_model, qkv_dim]
-      w.emplace_back((size_t)c.d_model() * c.qkv_dim());
+      // CPU QKV weight with shape = [d_model, qkv_size]
+      w.emplace_back((size_t)c.d_model() * c.qkv_size());
 
       // NOTE: w.back() is a std::vector<float>
       for (auto& f : w.back()) f = nd(rng);
@@ -781,28 +784,28 @@ struct Engine {
     d_slots.copy_h2d(md.slot_mapping);
 
     // Total number of tokens (padded to multiple of 8) for this batch of requests
-    const int T = md.num_tokens;
+    const int TOTAL_TOKENS = md.num_tokens;
 
     // Model Dimension
     const int MD = cfg.d_model();
 
     // Total number of elements of 3 tensors Q, K, V.
-    const int QKV = cfg.qkv_dim();
+    const int QKV_SIZE = cfg.qkv_size();
 
     // Q heads
-    const int QH = cfg.num_q_heads;
+    const int QUERY_HEADS = cfg.num_q_heads;
 
     // KV heads
-    const int KH = cfg.num_kv_heads;
+    const int KV_HEADS = cfg.num_kv_heads;
     
     // Head Dimension
-    const int HD = cfg.head_dim;
+    const int HEAD_SIZE = cfg.head_dim;
 
-    assert(QH % KH == 0 && "query heads should be divisible by kv heads");
-    const int GQA = QH / KH;
+    assert(QUERY_HEADS % KV_HEADS == 0 && "query heads should be divisible by kv heads");
+    const int GQA_SIZE = QUERY_HEADS / KV_HEADS;
 
-    // NOTE: MAX_ROWS is not required to be divisible by GQA
-    const int tiles_per_req = cdiv(md.max_query_len, MAX_ROWS / GQA);
+    // NOTE: MAX_ROWS is not required to be divisible by GQA_SIZE
+    const int tiles_per_req = cdiv(md.max_query_len, MAX_ROWS / GQA_SIZE);
 
     // Why scaling is needed?
     // 
@@ -815,14 +818,14 @@ struct Engine {
     // 
     // 3. Softmax saturation and vanishing gradients: Without scaling, large head_dim values produce large raw scores. 
     // Softmax then turns into near-one-hot probabilities where gradients become tiny, slowing or stalling learning.
-    const float scale = 1.f / std::sqrt((float)HD);
+    const float scale = 1.f / std::sqrt((float)HEAD_SIZE);
 
     double step_gemm = 0.0, step_attn = 0.0;
 
     for (int layer = 0; layer < cfg.num_layers; ++layer) {
       // Input hidden states for this layer (padding rows stay 0).
       // x includes embedding vectors of all tokens of this batch of requests
-      std::vector<float> x((size_t)T * MD, 0.f);
+      std::vector<float> x((size_t)TOTAL_TOKENS * MD, 0.f);
 
       // NOTE: `md.positions` contains positions of real tokens, not positions of padded tokens.
       for (int ridx = 0; ridx < md.num_reqs; ++ridx)
@@ -830,29 +833,29 @@ struct Engine {
           make_hidden(MD, batch[ridx].req->id, md.positions[tidx], layer, &x[(size_t)tidx * MD]);
 
       d_x.copy_h2d(x);
-      d_qkv.alloc((size_t)T * QKV);
-      d_out.alloc((size_t)T * QH * HD);
+      d_qkv.alloc((size_t)TOTAL_TOKENS * QKV_SIZE);
+      d_out.alloc((size_t)TOTAL_TOKENS * QUERY_HEADS * HEAD_SIZE);
 
       // 1. QKV projection.
       const dim3 gemm_block(TILE, TILE);
-      const dim3 gemm_grid(cdiv(QKV, TILE), cdiv(T, TILE));
+      const dim3 gemm_grid(cdiv(QKV_SIZE, TILE), cdiv(TOTAL_TOKENS, TILE));
 
-      // d_x.shape        = [T, MD]
-      // d_w[layer].shape = [MD, (QH + 2 * KH) * HD]
-      // d_qkv.shape      = [T, (QH + 2 * KH) * HD]
-      gemm_tiled<<<gemm_grid, gemm_block>>>(d_x.ptr, d_w[layer], d_qkv.ptr, T, QKV, MD);
+      // d_x.shape        = [TOTAL_TOKENS, MD]
+      // d_w[layer].shape = [MD, (QUERY_HEADS + 2 * KV_HEADS) * HEAD_SIZE]
+      // d_qkv.shape      = [TOTAL_TOKENS, (QUERY_HEADS + 2 * KV_HEADS) * HEAD_SIZE]
+      gemm_tiled<<<gemm_grid, gemm_block>>>(d_x.ptr, d_w[layer], d_qkv.ptr, TOTAL_TOKENS, QKV_SIZE, MD);
       CUDA_CHECK(cudaGetLastError());
 
       // 2. Write K/V into the paged cache. K and V are column slices of QKV.
       // NOTE: d_qkv = [Q|K|V]
-      const float* d_k = d_qkv.ptr + QH * HD;
-      const float* d_v = d_qkv.ptr + (QH + KH) * HD;
-      reshape_and_cache_kernel<kHeadDim, kBlockSize><<<T, 128>>>(d_k, d_v, QKV, d_slots.ptr, d_kv[layer], cfg.num_blocks, KH);
+      const float* d_k = d_qkv.ptr + QUERY_HEADS * HEAD_SIZE;
+      const float* d_v = d_qkv.ptr + (QUERY_HEADS + KV_HEADS) * HEAD_SIZE;
+      reshape_and_cache_kernel<kHeadDim, kBlockSize><<<TOTAL_TOKENS, 128>>>(d_k, d_v, QKV_SIZE, d_slots.ptr, d_kv[layer], cfg.num_blocks, KV_HEADS);
       CUDA_CHECK(cudaGetLastError());
 
       // 3. Paged attention, reading Q from the first columns of QKV.
-      paged_attention(/*output=*/d_out.ptr, QH * HD, /*query=*/d_qkv.ptr, QKV,
-                      /*kv_cache=*/d_kv[layer], cfg.num_blocks, QH, KH,
+      paged_attention(/*output=*/d_out.ptr, QUERY_HEADS * HEAD_SIZE, /*query=*/d_qkv.ptr, QKV_SIZE,
+                      /*kv_cache=*/d_kv[layer], cfg.num_blocks, QUERY_HEADS, KV_HEADS,
                       /*query_start_loc=*/d_qsl.ptr, /*seq_lens=*/d_seq.ptr,
                       /*block_table=*/d_bt.ptr, cfg.max_blocks_per_req(), md.num_reqs,
                       /*max_query_len=*/md.max_query_len, scale);
@@ -861,35 +864,35 @@ struct Engine {
 
       // // ---- reference check on the CPU
       // std::vector<float> qkv, out;
-      // d_qkv.copy_d2h(qkv, (size_t)T * QKV);
-      // d_out.copy_d2h(out, (size_t)T * QH * HD);
+      // d_qkv.copy_d2h(qkv, (size_t)TOTAL_TOKENS * QKV_SIZE);
+      // d_out.copy_d2h(out, (size_t)TOTAL_TOKENS * QUERY_HEADS * HEAD_SIZE);
 
       // for (int ridx = 0; ridx < md.num_reqs; ++ridx) {
       //   const int id = batch[ridx].req->id;
       //   auto& hk = ref_k[id][layer];
       //   auto& hv = ref_v[id][layer];
       //   const int t_begin = md.query_start_loc[ridx], t_end = md.query_start_loc[ridx + 1];
-      //   std::vector<float> ref_qkv((size_t)(t_end - t_begin) * QKV);
+      //   std::vector<float> ref_qkv((size_t)(t_end - t_begin) * QKV_SIZE);
 
       //   for (int t = t_begin; t < t_end; ++t) {  // reference projection
-      //     float* row = &ref_qkv[(size_t)(t - t_begin) * QKV];
-      //     for (int n = 0; n < QKV; ++n) {
+      //     float* row = &ref_qkv[(size_t)(t - t_begin) * QKV_SIZE];
+      //     for (int n = 0; n < QKV_SIZE; ++n) {
       //       double acc = 0.0;
-      //       for (int k = 0; k < MD; ++k) acc += (double)x[(size_t)t * MD + k] * w[layer][(size_t)k * QKV + n];
+      //       for (int k = 0; k < MD; ++k) acc += (double)x[(size_t)t * MD + k] * w[layer][(size_t)k * QKV_SIZE + n];
       //       row[n] = (float)acc;
-      //       step_gemm = std::max(step_gemm, (double)std::fabs(row[n] - qkv[(size_t)t * QKV + n]));
+      //       step_gemm = std::max(step_gemm, (double)std::fabs(row[n] - qkv[(size_t)t * QKV_SIZE + n]));
       //     }
-      //     hk.insert(hk.end(), row + QH * HD, row + (QH + KH) * HD);
-      //     hv.insert(hv.end(), row + (QH + KH) * HD, row + QKV);
+      //     hk.insert(hk.end(), row + QUERY_HEADS * HEAD_SIZE, row + (QUERY_HEADS + KV_HEADS) * HEAD_SIZE);
+      //     hv.insert(hv.end(), row + (QUERY_HEADS + KV_HEADS) * HEAD_SIZE, row + QKV_SIZE);
       //   }
       //   for (int t = t_begin; t < t_end; ++t)  // reference attention
-      //     for (int h = 0; h < QH; ++h) {
-      //       std::vector<float> ref(HD);
-      //       naive_attention(cfg, &ref_qkv[(size_t)(t - t_begin) * QKV + h * HD], h / (QH / KH), hk,
+      //     for (int h = 0; h < QUERY_HEADS; ++h) {
+      //       std::vector<float> ref(HEAD_SIZE);
+      //       naive_attention(cfg, &ref_qkv[(size_t)(t - t_begin) * QKV_SIZE + h * HEAD_SIZE], h / (QUERY_HEADS / KV_HEADS), hk,
       //                       hv, md.positions[t] + 1, ref.data());
-      //       for (int d = 0; d < HD; ++d)
+      //       for (int d = 0; d < HEAD_SIZE; ++d)
       //         step_attn = std::max(
-      //             step_attn, (double)std::fabs(ref[d] - out[(size_t)t * QH * HD + h * HD + d]));
+      //             step_attn, (double)std::fabs(ref[d] - out[(size_t)t * QUERY_HEADS * HEAD_SIZE + h * HEAD_SIZE + d]));
       //     }
       // }
     }
