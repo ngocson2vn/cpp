@@ -60,7 +60,7 @@ struct Config {
   int num_kv_heads = 8;  // GQA: 4 query heads share each KV head
   int head_dim = kHeadDim;
   int block_size = kBlockSize;
-  int num_blocks = 16;   // size of the pool (fixed at startup)
+  int num_blocks = 8;   // size of the pool (fixed at startup)
   int max_model_len = 256;
   int d_model() const { return num_q_heads * head_dim; }
   int qkv_dim() const { return (num_q_heads + 2 * num_kv_heads) * head_dim; }
@@ -540,7 +540,8 @@ class KVCacheManager {
     const int required_blocks = cdiv(total, cfg_.block_size) - (int)req.block_table.size();
     if (required_blocks > pool_.num_free()) return false;
 
-    // Allocate required_blocks from the BlockPool
+    // If required_blocks > 0, allocate required_blocks from the BlockPool
+    printf("  %s requires %d additional blocks\n", req.name.c_str(), required_blocks);
     for (int i = 0; i < required_blocks; ++i) {
       req.block_table.push_back(pool_.allocate());
     }
@@ -750,12 +751,12 @@ struct Engine {
 
   // Every request in batch moves forward by its n_new_tokens tokens through all 4 layers. 
   // Here's its outline, then each part:
-  void step(const std::vector<Scheduled>& batch) {
+  bool step(const std::vector<Scheduled>& batch) {
     ++step_no;
     for (const auto& s : batch)
       if (!cache_mgr.allocate_blocks(*(s.req))) {
-        std::printf("step %d: out of blocks for %s\n", step_no, s.req->name.c_str());
-        std::exit(1);
+        std::printf("infer step %d: out of blocks for %s\n\n", step_no, s.req->name.c_str());
+        return false;
       }
 
     // Metadata is built and uploaded once per step and shared by every layer.
@@ -897,18 +898,20 @@ struct Engine {
     worst_gemm = std::max(worst_gemm, step_gemm);
     worst_attn = std::max(worst_attn, step_attn);
 
-    std::printf("step %2d: %2d tokens (+%d pad), %2d attn tiles, free blocks %2d, "
+    std::printf("infer step %2d: %2d tokens (+%d pad), %2d attn tiles, free blocks %2d, "
                 "max|err| qkv %.1e attn %.1e  [",
                 step_no, md.num_actual_tokens, md.num_tokens - md.num_actual_tokens,
                 tiles_per_req, cache_mgr.num_free_blocks(), step_gemm, step_attn);
     for (size_t i = 0; i < batch.size(); ++i)
       std::printf("%s%s:%d", i ? " " : "", batch[i].req->name.c_str(), batch[i].req->n_new_tokens);
-    std::printf("]\n");
+    std::printf("]\n\n");
+
+    return true;
   }
 
   void finish(Request& req) {
     cache_mgr.free(req);
-    std::printf("      %s finished, blocks returned -> free blocks %d\n", req.name.c_str(),
+    std::printf("  %s finished, blocks returned -> free blocks %d\n", req.name.c_str(),
                 cache_mgr.num_free_blocks());
   }
 };
@@ -951,26 +954,49 @@ int main() {
 
   // 1) Three prompts prefilled together in one mixed batch.
   req0.n_new_tokens = 40;
-  eng.step({{&req0}});
-  // eng.step({{&req0, 40}, {&req1, 7}, {&req2, 23}});
+  req1.n_new_tokens = 7;
+  req2.n_new_tokens = 20;
+  std::vector<Scheduled> batch0 = {{&req0}, {&req1}, {&req2}};
+  eng.step(batch0);
+
   print_table(req0, cfg.block_size);
+  print_table(req1, cfg.block_size);
+  print_table(req2, cfg.block_size);
 
-  // // 2) Decode: one token per request per step. req0 crosses into a 4th block at token 48.
-  // for (int i = 0; i < 10; ++i) eng.step({{&req0, 1}, {&req1, 1}, {&req2, 1}});
-  // print_table(req0, cfg.block_size);
-
+  // 2) Decode: one token per request per step. req0 crosses into a 4th block at token 48.
   req0.n_new_tokens = 1;
-  eng.step({{&req0}});
+  req1.n_new_tokens = 1;
+  req2.n_new_tokens = 1;
+  bool ok = true;
+  while (ok) {
+    ok = eng.step(batch0);
+  }
 
   // 3) req0 finishes; its blocks go back to the pool.
   eng.finish(req0);
 
-  // // 4) req3 arrives with a 30-token prompt, prefilled in two chunks (16 + 14)
-  // //    alongside req1 and req2's decodes, then decodes.
-  // eng.step({{&req1, 1}, {&req2, 1}, {&req3, 16}});
-  // eng.step({{&req1, 1}, {&req2, 1}, {&req3, 14}});
-  // for (int i = 0; i < 6; ++i) eng.step({{&req1, 1}, {&req2, 1}, {&req3, 1}});
-  // print_table(req3, cfg.block_size);
+  // 4) req3 arrives with a 30-token prompt, prefilled in two chunks (16 + 14)
+  //    alongside req1 and req2's decodes, then decodes.
+  req1.n_new_tokens = 1;
+  req2.n_new_tokens = 1;
+  req3.n_new_tokens = 16;
+  std::vector<Scheduled> batch1 = {{&req1}, {&req2}, {&req3}};
+  eng.step(batch1);
+
+  req3.n_new_tokens = 14;
+  eng.step(batch1);
+
+  req1.n_new_tokens = 1;
+  req2.n_new_tokens = 1;
+  req3.n_new_tokens = 1;
+  ok = true;
+  while (ok) {
+    ok = eng.step(batch1);
+  }
+
+  print_table(req1, cfg.block_size);
+  print_table(req2, cfg.block_size);
+  print_table(req3, cfg.block_size);
 
   // // 5) A prompt too large for the remaining pool is refused, not partially placed.
   // const int free_before = eng.cache_mgr.num_free_blocks();
