@@ -1,13 +1,49 @@
-# Self-attention
+# Prologue
 Read more [Transformer_block.md](../../../LLM/Transformer_block.md)
 
-**Setup:** T = 5 tokens ("The cat sat on the"), `d_model = 4096`, `32 query heads` and `8 key/value heads` (grouped-query attention), `head_dim = 128`, MLP hidden size = 14,336.
+**Setup:** T = 5 tokens ("The cat sat on the"), `d_model = 4096`, `32 query heads` and `8 key/value heads` (grouped-query attention), head dimension `d = 128`, MLP hidden size = 14,336.
+
+Compute Q, K, and V:
+```
+# Tokens → hidden states
+tokens  [The, ␣cat, ␣sat, ␣on, ␣the]
+ids     [5]
+E       [128256, 4096]   embedding table
+x       [5, 4096]        E[ids]
+x_norm  [5, 4096]        RMSNorm (weight [4096])
+
+# Project to Q and K
+W_q   [4096, 4096]
+W_k   [1024, 4096]    8 heads × 128 (Group Query Attention)
+Q = x_norm · W_qᵀ   → [5, 4096]
+K = x_norm · W_kᵀ   → [5, 1024]
+
+# Split into heads
+Q  [5, 4096] → [5, 32, 128]
+K  [5, 1024] → [5,  8, 128]
+
+# Permute and repeat
+Q  [5, 32, 128] → [32, 5, 128]
+K  [5,  8, 128] → [ 8, 5, 128] -> repeat each row 4x -> [32, 5, 128] -> [32, 128, 5]
+
+# Final Q and K
+Q  [32, 5, 128]
+K  [32, 128, 5]
+```
+
+<br/>
+
+# Self-attention
+**Formula**: $`O = \text{softmax}\bigg(\frac{Q \cdot K^T}{\sqrt{d}}\bigg) \cdot V`$
 
 Self-attention takes Q, K, and V as input tensors and then performs only the following operations:
 
 ### 1. Attention scores
+$`S = \frac{Q \cdot K^T}{\sqrt{d}}`$
+
+For each query head:
 ```
-S[h, i, j] = Q[i, h] · K[j, h//4] / sqrt(128)     # [32, 5, 5]
+S[h, i, j] = Q[i, h] · K[j, h//4] / sqrt(128)     # S [32, 5, 5]
 ```
 Each of the 8 KV heads is shared by 4 query heads (32 / 8). Every query is scored against every key.
 
@@ -20,6 +56,7 @@ Here is each symbol, with its range in the 5-token example:
 | `j` | The **key position**: the position being looked at | 0 … 4 |
 | `Q[i, h]` | Query vector of position *i* for head *h* | 128 numbers |
 | `K[j, h//4]` | Key vector of position *j* from KV head *h//4* | 128 numbers |
+
 
 
 **The result: one number per (head, looker, lookee)**
@@ -64,6 +101,11 @@ NOTE: P means probabilities.
 Row `i` becomes a set of weights over positions 0..i that sum to 1. For example, one head's row for "the" might come out as [0.05, 0.60, 0.15, 0.10, 0.10] (numbers made up for illustration). That head would be mostly "looking at" "cat".
 
 **4. Weighted sum of values: the step where information moves**
+```
+V  [8, 5, 128] → repeat each row 4x -> [32, 5, 128]
+```
+
+Formula:
 ```
 O[i, h] = Σⱼ P[h, i, j] · V[j, h//4]               # [5, 32, 128]
 
