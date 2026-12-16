@@ -141,7 +141,7 @@ __global__ void reshape_and_cache_kernel(const float* key, const float* value, i
 //   block_table      [num_seqs][max_num_blocks_per_seq]
 //   max_query_len    most queries any one sequence has (FlashAttention: max_seqlen_q)
 //   key_cache,       the two halves of one layer's kv_cache (kv_cache.unbind(0)),
-//   value_cache      each [num_blocks][BLOCK_SIZE][num_kv_heads][HEAD_SIZE]
+//   val_cache      each [num_blocks][BLOCK_SIZE][num_kv_heads][HEAD_SIZE]
 //
 // The kernel knows nothing about requests or scheduler steps, only sequences.
 //
@@ -181,7 +181,7 @@ __global__ void paged_attention_kernel(
     float* output, int output_stride,  // [num_tokens][output_stride]
     const float* query, int q_stride,  // [num_tokens][q_stride]; head h at column h*HEAD_SIZE
     const float* key_cache,            // [num_blocks][BLOCK_SIZE][num_kv_heads][HEAD_SIZE]
-    const float* value_cache,          // same layout as key_cache
+    const float* val_cache,          // same layout as key_cache
     int num_q_heads, int num_kv_heads, // num_q_heads = number of query heads
     const int* query_start_loc,        // [num_seqs + 1]
     const int* seq_lens,               // [num_seqs]
@@ -262,23 +262,23 @@ __global__ void paged_attention_kernel(
 
     // For any token, its query head indices depend on `kv_head_idx`
     // kv_head_idx = 0
-    //   row =   0..3 -> head_idx = 0..3 
-    //   row =   4..7 -> head_idx = 0..3
-    //   row =  8..11 -> head_idx = 0..3
-    //   row = 12..15 -> head_idx = 0..3
+    //   row =   0..3 -> query_head_idx = 0..3 
+    //   row =   4..7 -> query_head_idx = 0..3
+    //   row =  8..11 -> query_head_idx = 0..3
+    //   row = 12..15 -> query_head_idx = 0..3
     // kv_head_idx = 1
-    //   row =   0..3 -> head_idx = 4..7 = 4 + row % 4
-    //   row =   4..7 -> head_idx = 4..7 = 4 + row % 4
-    //   row =  8..11 -> head_idx = 4..7 = 4 + row % 4
-    //   row = 12..15 -> head_idx = 4..7 = 4 + row % 4
-    const int head_idx = kv_head_idx * GQA + row % GQA;
+    //   row =   0..3 -> query_head_idx = 4..7 = 4 + row % 4
+    //   row =   4..7 -> query_head_idx = 4..7 = 4 + row % 4
+    //   row =  8..11 -> query_head_idx = 4..7 = 4 + row % 4
+    //   row = 12..15 -> query_head_idx = 4..7 = 4 + row % 4
+    const int query_head_idx = kv_head_idx * GQA + row % GQA;
 
     // query.shape = [num_tokens, q_stride], where num_tokens is total number of tokens in this batch of sequences
     // query_start: the start location of this sequence within this batch
     // tile_start: tile_idx * tokens_per_tile, which is the start location of this tile within this sequence
     // row_token_idx: is the token index within this tile
-    auto token_idx = (size_t)(query_start + tile_start + row_token_idx);
-    auto query_elem_idx = token_idx * q_stride + head_idx * HEAD_SIZE + d;
+    auto batch_token_idx = (size_t)(query_start + tile_start + row_token_idx);
+    auto query_elem_idx = batch_token_idx * q_stride + query_head_idx * HEAD_SIZE + d;
 
     // num_tile_tokens is the actual number of tokens in this tile.
     // For a sequence of 40 tokens, GQA = 4, and NROWS = 64:
@@ -298,14 +298,26 @@ __global__ void paged_attention_kernel(
   // => Only threads 0..63 run this for loop
   for (int row = tid; row < NROWS; row += NTHREADS) {
     const int row_token_idx = row / GQA;
+
+    // Compute the token position within this sequence for this row.
+    // A group of 4 rows should have the same position.
+    // Padding rows are assigned position -1.
     row_pos[row] = row_token_idx < num_tile_tokens ? context_len + tile_start + row_token_idx : -1;
+
+    // Initialize the maximum score value for this row to -INFINITY
     row_m[row] = -INFINITY;
+
+    // Initialize the sum of e^(s_j − m) to zero
     row_l[row] = 0.f;
   }
 
   __syncthreads();
 
+  // The total number of tokens in this sequence
   const int num_keys = context_len + tile_start + num_tile_tokens;  // seen by the tile's last query
+
+  // Each kv block has BLOCK_SIZE slots
+  // This is the ceiling number of kv blocks
   const int num_kv_blocks = (num_keys + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
   // Loop over num_kv_blocks
@@ -321,94 +333,154 @@ __global__ void paged_attention_kernel(
     // Load K and V from this physical block
     // NOTE: kv_token_stride = num_kv_heads * HEAD_SIZE
     for (int i = tid; i < BLOCK_SIZE * HEAD_SIZE; i += NTHREADS) {
-      const int block_offset = i / HEAD_SIZE, d = i % HEAD_SIZE;
-      Ks[block_offset][d] = key_cache[block_base + (size_t)block_offset * kv_token_stride + d];
-      Vs[block_offset][d] = value_cache[block_base + (size_t)block_offset * kv_token_stride + d];
+      const int offset = i / HEAD_SIZE;
+      const int d = i % HEAD_SIZE;
+      Ks[offset][d] = key_cache[block_base + (size_t)offset * kv_token_stride + d];
+      Vs[offset][d] = val_cache[block_base + (size_t)offset * kv_token_stride + d];
     }
 
     __syncthreads();
 
     // b. S = Q . K^T * scale; masked (future or unused) entries get -inf
+    // Every query row multiplies with valid keys in this block to produce a score
     for (int i = tid; i < NROWS * BLOCK_SIZE; i += NTHREADS) {
-      const int row = i / BLOCK_SIZE, block_offset = i % BLOCK_SIZE;
-      const int key_pos = logical_block * BLOCK_SIZE + block_offset;
+      // Query row
+      const int row = i / BLOCK_SIZE;
+
+      // Each offset corresponds to one token
+      const int offset = i % BLOCK_SIZE;
+
+      // Key position within this sequence
+      const int key_pos = logical_block * BLOCK_SIZE + offset;
+
+      // Initialize attention score
       float s = -INFINITY;
+
+      // If this key is valid, compute attention score
       if (row_pos[row] >= 0 && key_pos <= row_pos[row]) {
         float acc = 0.f;
-        for (int d = 0; d < HEAD_SIZE; ++d) acc += Qs[row][d] * Ks[block_offset][d];
+        for (int d = 0; d < HEAD_SIZE; ++d) {
+          acc += Qs[row][d] * Ks[offset][d];
+        }
+
         s = acc * scale;
       }
 
-      Ps[row][block_offset] = s;
+      Ps[row][offset] = s;
     }
 
     __syncthreads();
 
+    // 
+    // By this point, Ps[NROWS][BLOCK_SIZE] contains attention scores 
+    // against all keys of this physical block
+    // 
+
     // c. online softmax, one thread per row
+    // NOTE: Ps[NROWS][BLOCK_SIZE] will be updated to softmax's numerator values
     for (int row = tid; row < NROWS; row += NTHREADS) {
       float m_new = row_m[row];
-      for (int block_offset = 0; block_offset < BLOCK_SIZE; ++block_offset) {
-        m_new = fmaxf(m_new, Ps[row][block_offset]);
+      for (int offset = 0; offset < BLOCK_SIZE; ++offset) {
+        m_new = fmaxf(m_new, Ps[row][offset]);
       }
 
-      float alpha = 1.f, sum = 0.f;
-      if (m_new == -INFINITY) {  // nothing visible yet (unused row)
-        for (int block_offset = 0; block_offset < BLOCK_SIZE; ++block_offset) {
-          Ps[row][block_offset] = 0.f;
+      // By this point, m_new is the maximum attention score seen so far
+
+      float alpha = 1.f;
+      float sum = 0.f;
+
+      // NOTE: Ps[NROWS][BLOCK_SIZE] will be re-used to store softmax's numerator values from now on.
+      // 
+      // If m_new is -INFINITY, it means all attention scores for this row is -INFINITY.
+      // Then, we can conclude that this row is a padding row 
+      // and we can directly set Ps[row][offset] to zero so that they will produce attention outputs 
+      // as zero values
+      if (m_new == -INFINITY) {
+        for (int offset = 0; offset < BLOCK_SIZE; ++offset) {
+          Ps[row][offset] = 0.f;
         }
-      } else {
+      } 
+
+      // Compute softmax's numerator values
+      else {
         alpha = expf(row_m[row] - m_new);  // 0 on the row's first block
-        for (int block_offset = 0; block_offset < BLOCK_SIZE; ++block_offset) {
-          const float p = expf(Ps[row][block_offset] - m_new);  // masked: exp(-inf) = 0
-          Ps[row][block_offset] = p;
+        for (int offset = 0; offset < BLOCK_SIZE; ++offset) {
+          const float p = expf(Ps[row][offset] - m_new);  // masked: exp(-inf) = 0
+          Ps[row][offset] = p;
           sum += p;
         }
       }
+
       row_alpha[row] = alpha;
+
+      // Update running sum
       row_l[row] = row_l[row] * alpha + sum;
+
+      // Update the maximum attention score seen so far
       row_m[row] = m_new;
     }
 
     __syncthreads();
 
     // d. O = O * alpha + P . V
+    // NOTE: O is zero for the first block
+    // To deeply understand this formula, read paged_attention_kernel.md
+    // 
+    // Ps: [NROWS][BLOCK_SIZE]
+    // Vs:        [BLOCK_SIZE][HEAD_SIZE]
+    // Os: [NROWS][HEAD_SIZE]
     for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
-      const int row = i / HEAD_SIZE, d = i % HEAD_SIZE;
+      const int row = i / HEAD_SIZE;
+      const int   d = i % HEAD_SIZE;
       float acc = Os[row][d] * row_alpha[row];
-      for (int block_offset = 0; block_offset < BLOCK_SIZE; ++block_offset) {
-        acc += Ps[row][block_offset] * Vs[block_offset][d];
+      for (int offset = 0; offset < BLOCK_SIZE; ++offset) {
+        acc += Ps[row][offset] * Vs[offset][d];
       }
 
       Os[row][d] = acc;
     }
 
-    __syncthreads();  // Ks/Vs/Ps get overwritten by the next block
-  }
+    __syncthreads();
+
+    // Ks/Vs/Ps get overwritten by the next block
+  } // for (int logical_block = 0; logical_block < num_kv_blocks; ++logical_block)
+
 
   // Normalize and write [token][head][d].
   for (int i = tid; i < NROWS * HEAD_SIZE; i += NTHREADS) {
-    const int row = i / HEAD_SIZE, d = i % HEAD_SIZE;
-    if (row_pos[row] < 0) continue;
+    const int row = i / HEAD_SIZE;
+    const int d = i % HEAD_SIZE;
+
+    // Skip invalid row since row_l[row] is zero
+    if (row_pos[row] < 0) {
+      continue;
+    }
+
     const int row_token_idx = row / GQA;
-    const int head_idx = kv_head_idx * GQA + row % GQA;
-    const int idx = (size_t)(query_start + tile_start + row_token_idx) * output_stride 
-                    + head_idx * HEAD_SIZE + d;
+    const int query_head_idx = kv_head_idx * GQA + row % GQA;
+    const auto batch_token_idx = (size_t)(query_start + tile_start + row_token_idx);
+
+    // output_stride = QUERY_HEADS * HEAD_SIZE
+    const int idx = batch_token_idx * output_stride + query_head_idx * HEAD_SIZE + d;
+
+    // output: [TOTAL_TOKENS * QUERY_HEADS * HEAD_SIZE]
     output[idx] = Os[row][d] / row_l[row];
   }
 }
 
+
 // Host-side launcher. Splits the layer's kv_cache into key_cache and
-// value_cache (vLLM: kv_cache.unbind(0)) and sizes the grid from max_query_len.
+// val_cache (vLLM: kv_cache.unbind(0)) and sizes the grid from max_query_len.
 void paged_attention(float* output, int output_stride, const float* query, int q_stride,
                      const float* kv_cache, int num_blocks, int num_q_heads, int num_kv_heads,
                      const int* query_start_loc, const int* seq_lens, const int* block_table,
                      int max_num_blocks_per_seq, int num_seqs, int max_query_len, float scale) {
   const float* key_cache = kv_cache;
-  const float* value_cache = kv_cache + (size_t)num_blocks * kBlockSize * num_kv_heads * kHeadDim;
+  const float* val_cache = kv_cache + (size_t)num_blocks * kBlockSize * num_kv_heads * kHeadDim;
   const int tokens_per_tile = MAX_ROWS / (num_q_heads / num_kv_heads);
   const dim3 grid(cdiv(max_query_len, tokens_per_tile), num_seqs, num_kv_heads);
   paged_attention_kernel<kHeadDim, kBlockSize><<<grid, NUM_THREADS>>>(
-    output, output_stride, query, q_stride, key_cache, value_cache, 
+    output, output_stride, query, q_stride, key_cache, val_cache, 
     num_q_heads, num_kv_heads, query_start_loc, seq_lens, block_table, 
     max_num_blocks_per_seq, scale
   );
@@ -601,8 +673,8 @@ static void make_hidden(int d_model, int req_id, int pos, int layer, float* x) {
 //   }
 //   for (int p = 0; p < kv_len; ++p) sum += (s[p] = std::exp(s[p] - mx));
 //   for (int d = 0; d < HD; ++d) {
-//     double block_offset = 0.0;
-//     for (int p = 0; p < kv_len; ++p) block_offset += s[p] / sum * hv[(size_t)p * row + kvh * HD + d];
+//     double offset = 0.0;
+//     for (int p = 0; p < kv_len; ++p) offset += s[p] / sum * hv[(size_t)p * row + kvh * HD + d];
 //     out[d] = (float)o;
 //   }
 // }
