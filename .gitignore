@@ -16,3 +16,5 @@ site-packages
 refs/
 MLCompiler/pytorch/cpp_refs/**/build/
 CUDA/cuda-13.1
+vllm
+vllm_dev

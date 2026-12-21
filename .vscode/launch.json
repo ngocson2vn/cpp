@@ -225,5 +225,26 @@
             "MIMode": "gdb",
             "miDebuggerArgs": "-x '${workspaceFolder}/gdb.conf'"
         },
+        {
+            "name": "vllm_load_model",
+            "type": "debugpy",
+            "request": "launch",
+            "justMyCode": false,
+            "program": "${workspaceRoot}/LLM/vllm/build_worker_and_load.py",
+            "cwd": "${workspaceRoot}/LLM/vllm",
+            "args": [
+                "--tp",
+                "2",
+                "--model",
+                "models/llama_3_1_8b",
+                "--model-code",
+                "models/llama_3_1_8b/llama.py"
+            ],
+            "env": {
+                "PYTHONPATH": "/home/son.nguyen/.pyenv/versions/3.11.2/lib/python3.11/site-packages",
+                "LD_LIBRARY_PATH": "/usr/local/cuda-13.1/lib64:/usr/local/cuda-13.1/extras/CUPTI/lib64",
+                "CUDA_VISIBLE_DEVICES": "14,15"
+            }
+        },
     ]
 }
