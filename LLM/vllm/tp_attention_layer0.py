@@ -220,8 +220,10 @@ def causal_gqa_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
 
     # (query_heads, T, head_size) @ (query_heads, head_size, T) -> (query_heads, T, T)
     scores = torch.matmul(q.float(), kT.float()) / math.sqrt(head_size)
-    future = torch.ones(T, T, dtype=torch.bool, device=q.device).triu(1)
-    probs = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
+
+    # triu(1) excludes the main diagonal: do not mask elements on and below the main diagonal
+    mask = torch.ones(T, T, dtype=torch.bool, device=q.device).triu(1)
+    probs = scores.masked_fill(mask, -torch.inf).softmax(dim=-1)
 
     # (query_heads, T, T) @ (query_heads, T, head_size) -> (query_heads, T, head_size)
     out = torch.matmul(probs.to(v.dtype), v)
@@ -328,19 +330,35 @@ def main() -> None:
     # NOTE: model.embed_tokens.weight has shape = (vocab_size=128256, hidden_size=4096)
     # vocab_rows = vocab_size // world_size
     # v0 = rank * vocab_rows
+    # embed.shape = [vocab_rows, hidden_size]
     embed = ckpt.read("model.embed_tokens.weight", rows=(v0, v0 + vocab_rows), device=device, dtype=dtype)
 
-    ln_w = ckpt.read(f"{L}.input_layernorm.weight", device=device, dtype=dtype)
+    # wn.shape = [hidden_size]
+    wn = ckpt.read(f"{L}.input_layernorm.weight", device=device, dtype=dtype)
+
+    # NOTE: all weight tensors are stored as [output_size, input_size]
+    # Later we compute y = x @ W.T
+    # x.shape = [input_size]
+    # W.shape = [output_size, input_size]
+    # => We must split W by rows
+
+    # W.shape = [output_size = 4096, input_size is hidden_size (4096)]
     wq = ckpt.read(f"{L}.self_attn.q_proj.weight", rows=(rank * q_size, (rank + 1) * q_size), device=device, dtype=dtype)
+
+    # W.shape = [output_size = 1024, input_size is hidden_size (4096)]
     wk = ckpt.read(f"{L}.self_attn.k_proj.weight", rows=(rank * kv_size, (rank + 1) * kv_size), device=device, dtype=dtype)
     wv = ckpt.read(f"{L}.self_attn.v_proj.weight", rows=(rank * kv_size, (rank + 1) * kv_size), device=device, dtype=dtype)
-    w_qkv = torch.cat([wq, wk, wv], dim=0)  # vLLM's fused qkv_proj shard
+
+    # vLLM's fused qkv_proj shard
+    # w_qkv.shape = [query_heads + 2 * kv_heads, hidden_size]
+    w_qkv = torch.cat([wq, wk, wv], dim=0)
     del wq, wk, wv
+
     P.common(f"w_qkv.shape = {w_qkv.shape}\n")
 
-    # x.shape = [q_size]
-    # W.shape = [4096, full_query_heads * head_size]
-    # => W must be split by columns, not by rows
+    # Later we compute y = x @ W.T
+    # x.shape = [partial_input_size]
+    # Because W.shape = [4096, input_size], we must split it by columns, not by rows
     wo = ckpt.read(f"{L}.self_attn.o_proj.weight", cols=(rank * q_size, (rank + 1) * q_size), device=device, dtype=dtype)
 
     def shard_row(name: str, full: str, how: str, t: torch.Tensor) -> str:
@@ -351,7 +369,7 @@ def main() -> None:
     P.common(f"  {'':<9}{'tensor':<16} {'full shape on disk':<32} {'part this rank reads':<32}    this rank's shard")
     P.per_rank(
         shard_row("embed_tokens", str(ckpt.shape("model.embed_tokens.weight")), f"rows {v0}:{v0 + vocab_rows}", embed),
-        shard_row("input_layernorm", str(tuple(ln_w.shape)), "all (replicated)", ln_w),
+        shard_row("input_layernorm", str(tuple(wn.shape)), "all (replicated)", wn),
         shard_row("q|k|v -> qkv", f"{q_full} + 2x{kv_full}",
                   f"q rows {rank * q_size}:{(rank + 1) * q_size}, k/v {rank * kv_size}:{(rank + 1) * kv_size}", w_qkv),
         shard_row("o_proj", str(ckpt.shape(f"{L}.self_attn.o_proj.weight")), f"cols {rank * q_size}:{(rank + 1) * q_size}", wo),
@@ -390,11 +408,20 @@ def main() -> None:
 
     # ---- 4. Vocab-parallel embedding  [all-reduce #1] ----------------------
     P.section("4. Vocab-parallel embedding  [all-reduce #1]")
+    """
+    The key reason for doing vocab-parallel embedding is GPU memory. 
+    The embedding table is one of the largest single weights in the model, 
+    and splitting it means each GPU stores only part of it. 
+    
+    Speed isn't the reason: the lookup only copies 6 rows, so there is almost no computation to share.
+
+    For an 8B model the saving is modest. It grows with larger models: Llama 3.1 405B has the same vocabulary but a hidden size of 16,384, so each table is about 4.2 GB.
+    """
 
     # NOTE: owned_ids will be a boolean tensor
     owned_ids: torch.Tensor = (token_ids >= v0) & (token_ids < v0 + vocab_rows)
 
-    # clamp forces each value into range [0, vocab_rows - 1]: 
+    # clamp(a, b) forces each value into range [0, vocab_rows - 1]: 
     # anything below 0 becomes 0, and anything above 64127 becomes 64127.
     local_ids = (token_ids - v0).clamp(0, vocab_rows - 1)
 
@@ -407,12 +434,13 @@ def main() -> None:
     # zero rows for tokens not owned
     # embed[local_ids] is a tensor, where each row is a embed[id] for id in local_ids
     # masked_fill broadcasts the second dimension so that the shape of `embed[local_ids]` matches with the shape of `mask`
+    # x.shape = [T, hidden_size]
     x = embed[local_ids].masked_fill(mask, 0)
 
     P.per_rank(f"owns {int(owned_ids.sum())} of {T} tokens (mask {owned_ids.int().tolist()}); "
                f"row sums before all-reduce: {[round(v, 3) for v in x.float().sum(-1).tolist()]}")
 
-    # After that call, every rank holds the same full x of shape (6, 4096), with the real embedding for all 6 tokens.
+    # After this call, every rank holds the same full x of shape (6, 4096), with the real embedding for all 6 tokens.
     # In this step, x also exactly matches what a single GPU would compute. 
     # Each token's row is real on one rank and zero on the others, so the sum is only value + 0, which has no rounding error. 
     # That is why step 11 should report identical for "embedding x".
@@ -424,21 +452,27 @@ def main() -> None:
     # ---- 5. Input RMSNorm (replicated) ---------------------------------------
     P.section("5. Input RMSNorm: replicated, every rank computes the same thing")
 
-    h = rms_norm(x, ln_w, cfg["eps"])
+    # [hidden_size] * [T, hidden_size]
+    h = rms_norm(x, wn, cfg["eps"])
     P.per_rank(f"h {tuple(h.shape)}, checksum {h.float().sum().item():.6f}")
 
     # ---- 6. Column-parallel QKV projection ---------------------------------
     P.section("6. Column-parallel q/k/v projection: no communication")
+    """
+    Since w_qkv will be transposed to turn its rows into columns and
+    each rank operates on its own columns, so this step is called "Column-parallel q/k/v projection".
+    Column-parallel doesn't require all-reduce.
+    """
 
-    # h.shape       = [6, 4096]    <=> [T,           input_size]
-    # w_qkv.shape   = [3072, 4096] <=> [output_size, input_size]
-    # w_qkv.T.shape = [4096, 3072] <=> [input_size, output_size]
-    # [T, input_size] @ [input_size, output_size] = [T, output_size]
+    # h.shape       = [6, 4096]    <=> [T,                   input_size]
+    # w_qkv.shape   = [3072, 4096] <=> [partial_output_size, input_size]
+    # w_qkv.T.shape = [4096, 3072] <=> [input_size, partial_output_size]
+    # [T, input_size] @ [input_size, partial_output_size] = [T, partial_output_size]
     qkv = h @ w_qkv.T
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
     q = q.reshape(T, query_heads, head_size)
-    k = k.reshape(T, kv_heads, head_size)
-    v = v.reshape(T, kv_heads, head_size)
+    k = k.reshape(T, kv_heads,    head_size)
+    v = v.reshape(T, kv_heads,    head_size)
     P.per_rank(f"h {tuple(h.shape)} @ W_qkv_shard^T {tuple(w_qkv.T.shape)} -> {tuple(qkv.shape)} "
                f"-> q {tuple(q.shape)}, k {tuple(k.shape)}, v {tuple(v.shape)}")
     P.common("Each output column needs all of h (which every rank has) and one weight row",
@@ -461,6 +495,7 @@ def main() -> None:
     # attn.shape = (T, query_heads, head_size)
     attn, probs = causal_gqa_attention(q, k, v)
     attn = attn.reshape(T, q_size)
+
     last = probs[0, -1]  # first local head, last token
     top = last.topk(min(3, T))
     peek = ", ".join(f"pos {p} {tok_str(int(token_ids[p]))} {w:.2f}" for w, p in zip(top.values.tolist(), top.indices.tolist()))
@@ -471,6 +506,10 @@ def main() -> None:
 
     # ---- 9. Row-parallel o_proj  [all-reduce #2] ---------------------------
     P.section("9. Row-parallel o_proj  [all-reduce #2]")
+    """
+    wo.T turns its columns into rows, this step is called "Row-parallel o_proj"
+    Row-parallel requires all-reduce because y = x @ W.T is just a partial sum.
+    """
 
     # NOTE:
     # wo.shape = [4096, q_size]
@@ -482,7 +521,8 @@ def main() -> None:
     P.common("Each rank used only its half of the input columns, so each result is a",
              "partial sum. Adding the partials gives the real output:")
 
-    # Element-wise sum
+    # Element-wise sum `out` tensors
+    # After this, `out` tensor is identical across ranks
     all_reduce_sum(out, "o_proj output (row-parallel)")
 
     P.per_rank(f"after all-reduce: token 0 {head4(out[0])}")
@@ -510,7 +550,7 @@ def main() -> None:
             Wk = ckpt.read(f"{L}.self_attn.k_proj.weight", device=device, dtype=dtype)
             Wv = ckpt.read(f"{L}.self_attn.v_proj.weight", device=device, dtype=dtype)
             Wo = ckpt.read(f"{L}.self_attn.o_proj.weight", device=device, dtype=dtype)
-            h_ref = rms_norm(x_ref, ln_w, cfg["eps"])
+            h_ref = rms_norm(x_ref, wn, cfg["eps"])
             q_ref = apply_rope((h_ref @ Wq.T).reshape(T, n_heads, head_size), cos, sin)
             k_ref = apply_rope((h_ref @ Wk.T).reshape(T, n_kv_heads, head_size), cos, sin)
             v_ref = (h_ref @ Wv.T).reshape(T, n_kv_heads, head_size)

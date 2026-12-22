@@ -194,3 +194,72 @@ rank 1: [3, 4] with the right columns  -> [6, 12]
 sum                                    -> [7, 14]   same as the full multiplication
 ```
 
+<br/>
+
+# Row Parallel and Column Parallel
+The same split looks like a "row" split or a "column" split depending on which way round you write the weight matrix.
+
+Nothing changes in the math; only the label depends on how the weight is written down.
+
+**Step 1: there are two ways to write the same layer**
+
+| | Formula | Weight shape | Who writes it this way |
+|---|---|---|---|
+| PyTorch code | `Y = X @ W.T` | `W` is `(output, input)` | your script, `nn.Linear`, the safetensors file |
+| The paper | `Y = X A` | `A` is `(input, output)` | Megatron-LM, the paper that named these splits |
+
+`A` is just `W.T`. The paper writes the weight already transposed, so its formula needs no `.T`.
+
+**Step 2: transposing swaps rows and columns**
+
+Here is a tiny layer with 3 inputs and 2 outputs, written both ways:
+
+```
+W (PyTorch, stored on disk)       A = W.T (paper)
+
+         in0  in1  in2                    out0  out1
+out0  [   a    b    c  ]          in0  [   a     d  ]
+out1  [   d    e    f  ]          in1  [   b     e  ]
+                                  in2  [   c     f  ]
+```
+
+They hold the same six numbers. Look at the weights for input `in0`, which are `a` and `d`:
+
+- in `W` they form a **column**
+- in `A` they form a **row**
+
+So "the weights for some inputs" are columns in `W` and rows in `A`.
+
+**Step 3: apply it to `o_proj`**
+
+For `o_proj`, each rank keeps the weights for **its own inputs** (its heads' outputs):
+
+- The paper looks at `A`, where inputs are rows, so it says **split by rows**. That gives the name *row-parallel*.
+- Your script reads `W` from disk, where inputs are columns, so the code says `cols=...`.
+
+Both describe the same numbers going to the same rank.
+
+**Step 4: q/k/v is the mirror image**
+
+For q/k/v, each rank keeps the weights for **its own outputs** (its heads):
+
+- In `A`, outputs are columns, so the name is *column-parallel*.
+- In `W`, outputs are rows, so the code says `rows=...`.
+
+**Everything side by side**
+
+| Layer | Each rank keeps | Code reads (`W`) | Paper splits (`A`) | Name |
+|---|---|---|---|---|
+| q/k/v | some **outputs** | rows | columns | column-parallel |
+| `o_proj` | some **inputs** | columns | rows | row-parallel |
+
+This mismatch is already in your script's header, which says "output rows (column-parallel)" for step 6 and "input columns (row-parallel)" for step 9.
+
+**An easier way to remember it**
+
+Don't worry about rows and columns at all. Ask whether the layer is split by **outputs** or by **inputs**:
+
+- **Split by outputs (column-parallel):** each rank computes some complete output values, so no communication is needed.
+- **Split by inputs (row-parallel):** each rank computes a partial sum for every output, so an all-reduce adds them up.
+
+vLLM's classes are named `ColumnParallelLinear` and `RowParallelLinear` after the paper, even though vLLM stores weights the PyTorch way, `(output, input)`. So when you read vLLM code, expect the same flip: in `RowParallelLinear` the weight is split along its input dimension, which is dimension 1, the columns.
