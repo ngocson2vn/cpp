@@ -456,6 +456,13 @@ def main():
         torch.bfloat16 if device.type == "cuda" else torch.float32)
     tol = 2e-2 if dtype != torch.float32 else 1e-4
 
+    banner("0. Check supported FA version")
+    compute_cap = torch.cuda.get_device_capability(device) if device.type == "cuda" else tuple(8, 0)
+    major, minor = compute_cap
+    fa_version = 3 if major == 9 else 4 if major == 10 else 2
+    print(f"FlashAttention FA{fa_version} is compatible with sm_{major}{minor}")
+
+
     # ------------------------------------------------------------- model
     banner("1. Layer 0 of Llama 3.1 8B")
     cfg = LlamaConfig.from_json(model_file(args.model, "config.json"))
