@@ -4,8 +4,8 @@
             "name": "Linux",
             "includePath": [
                 "/usr/local/cuda-13.1/targets/x86_64-linux/include",
-                "${env:HOME}/.local/lib/python3.11/site-packages/torch/include",
-                "${env:HOME}/.local/lib/python3.11/site-packages/torch/include/torch/csrc/api/include",
+                "${env:HOME}/.pyenv/versions/3.11.2/lib/python3.11/site-packages/torch/include",
+                "${env:HOME}/.pyenv/versions/3.11.2/lib/python3.11/site-packages/torch/include/torch/csrc/api/include",
                 "${workspaceFolder}/CUDA/src/**"
             ],
             "defines": [],
@@ -15,8 +15,8 @@
             "browse": {
                 "path": [
                     "/usr/local/cuda-13.1/targets/x86_64-linux/include",
-                    "${env:HOME}/.local/lib/python3.11/site-packages/torch/include",
-                    "${env:HOME}/.local/lib/python3.11/site-packages/torch/include/torch/csrc/api/include",
+                    "${env:HOME}/.pyenv/versions/3.11.2/lib/python3.11/site-packages/torch/include",
+                    "${env:HOME}/.pyenv/versions/3.11.2/lib/python3.11/site-packages/torch/include/torch/csrc/api/include",
                     "${workspaceFolder}/CUDA/src/**"
                 ],
                 "databaseFilename": "${workspaceFolder}/.vscode/vc.db",
